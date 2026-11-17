@@ -25,9 +25,10 @@ namespace wimsmith
         else Info(text, icon);
     }
 
-    static bool Ask(const wstring& text, UINT icon)
+    // yesKey: the language key of the button that goes on (the other one is Cancel)
+    static bool Ask(const wstring& text, UINT icon, const wchar_t* yesKey)
     {
-        if (!quiet) return YesNo(text, icon);
+        if (!quiet) return Confirm(text, icon, L::T(yesKey), L::T(L"bk.btn_cancel"));
         if (icon == MB_ICONWARNING) Print(text, true);   // a warning is still shown
         return true;
     }
@@ -187,7 +188,7 @@ namespace wimsmith
             ComboAdd(cbo, text);
         }
         ComboSelect(cbo, sel);
-        HWND ok = Button(d, L"OK"), cancel = Button(d, L::T(L"bk.btn_cancel"));
+        HWND ok = Button(d, L::T(L"rb.use_image")), cancel = Button(d, L::T(L"bk.btn_cancel"));
         Primary(ok, false);
         SetLayout(d, [=](int cw, int ch)
         {
@@ -313,7 +314,7 @@ namespace wimsmith
             if (!e.empty()) Print(L::F(L"bk.after_failed", L::T(L"bk.after_restart"), e), true);
             return;
         }
-        if (YesNo(L::F(L"rb.done", file), MB_ICONQUESTION))
+        if (Confirm(L::F(L"rb.done", file), MB_ICONQUESTION, L::T(L"rb.restart_now"), L::T(L"rb.restart_later")))
         {
             wstring e = RunShutdown(true);
             if (!e.empty()) Info(L::F(L"bk.after_failed", L::T(L"bk.after_restart"), e), MB_ICONERROR);
@@ -329,8 +330,8 @@ namespace wimsmith
         wstring fs = root.size() == 3 ? DriveFileSystem(root[0]) : wstring();
         if (!EqualsI(fs, L"NTFS")) { Tell(L::F(L"vb.not_ntfs", vhd, fs.empty() ? wstring(L"-") : fs), MB_ICONWARNING); return 1; }
         // Windows does not support native VHD boot from a BitLocker drive
-        if (BitLockerOn(root[0]) && !Ask(L::F(L"vb.bitlocker", vhd, root.substr(0, 2)), MB_ICONWARNING)) return 0;
-        if (!Ask(L::F(L"vb.confirm", vhd, Gb(FileSize(vhd))), MB_ICONQUESTION)) return 0;
+        if (BitLockerOn(root[0]) && !Ask(L::F(L"vb.bitlocker", vhd, root.substr(0, 2)), MB_ICONWARNING, L"rb.go_on")) return 0;
+        if (!Ask(L::F(L"vb.confirm", vhd, Gb(FileSize(vhd))), MB_ICONQUESTION, L"rb.make_entry")) return 0;
         wstring workDir;
         DWORD code = 0;
         try
@@ -405,15 +406,15 @@ namespace wimsmith
             }
             catch (const HelperError&) {}
             if (missing) { Tell(L::F(L"rb.no_loader", wim, index, loader, uefi ? wstring(L"UEFI") : wstring(L"BIOS")), MB_ICONWARNING); return 1; }
-            if (!pe && !Ask(L::F(L"rb.not_pe", index, im->Name, im->InstallationType.empty() ? wstring(L"-") : im->InstallationType), MB_ICONWARNING))
+            if (!pe && !Ask(L::F(L"rb.not_pe", index, im->Name, im->InstallationType.empty() ? wstring(L"-") : im->InstallationType), MB_ICONWARNING, L"rb.go_on"))
                 return 0;
         }
         // the boot manager reads the WIM from the drive: an encrypted one may fail
-        if (BitLockerOn(root[0]) && !Ask(L::F(L"rb.bitlocker", wim, root.substr(0, 2)), MB_ICONWARNING)) return 0;
+        if (BitLockerOn(root[0]) && !Ask(L::F(L"rb.bitlocker", wim, root.substr(0, 2)), MB_ICONWARNING, L"rb.go_on")) return 0;
         // the whole WIM is loaded into memory, and Windows PE needs about 1 GB more
         MEMORYSTATUSEX mem = { sizeof mem };
         if (GlobalMemoryStatusEx(&mem) && (unsigned long long)size + 1073741824ULL > mem.ullTotalPhys
-            && !Ask(L::F(L"rb.low_memory", wim, Gb(size), Gb((long long)mem.ullTotalPhys)), MB_ICONWARNING))
+            && !Ask(L::F(L"rb.low_memory", wim, Gb(size), Gb((long long)mem.ullTotalPhys)), MB_ICONWARNING, L"rb.go_on"))
             return 0;
         // boot.sdi: the one of Windows (copy_sdi = 0, the default) where the boot
         // manager can read it, else next to the WIM (copied when missing); the
@@ -427,7 +428,7 @@ namespace wimsmith
         if (setBoot) text += L"\r\n\r\n" + (f.BootIndex > 0 ? L::F(L"rb.confirm_set_boot", f.BootIndex, index) : L::F(L"rb.confirm_set_boot_none", index));
         bool copySdi = sdiNextToWim && !FileExists(sdi);
         if (copySdi) text += L"\r\n\r\n" + L::F(L"rb.confirm_sdi", sdi) + (wantDelete ? L"\r\n" + L::T(L"rb.confirm_sdi_delete") : wstring());
-        if (!Ask(text, MB_ICONQUESTION)) return 0;
+        if (!Ask(text, MB_ICONQUESTION, L"rb.make_entry")) return 0;
 
         wstring workDir;
         DWORD code = 0;

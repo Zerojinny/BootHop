@@ -589,6 +589,39 @@ namespace ui
                         r = 0;
                         return true;
                     }
+                    case LVN_ODFINDITEMW:
+                    {
+                        // typing a name selects it, as in Explorer: the list (owner data)
+                        // asks for the row whose name starts with psz, from iStart on;
+                        // the typing pace, the same letter again (next row) and the
+                        // wrap to the top are the list's own. A typed search comes with
+                        // LVFI_SUBSTRING (flags 0x26), not LVFI_PARTIAL: both are a
+                        // match of the start. rows is in the order of the list (Sort).
+                        NMLVFINDITEMW* f = (NMLVFINDITEMW*)n;
+                        LRESULT found = -1;
+                        int count = (int)rows.size();
+                        UINT flags = f->lvfi.flags;
+                        if ((flags & (LVFI_STRING | LVFI_PARTIAL | LVFI_SUBSTRING)) && f->lvfi.psz && *f->lvfi.psz && count > 0)
+                        {
+                            int len = (int)wcslen(f->lvfi.psz);
+                            bool partial = (flags & (LVFI_PARTIAL | LVFI_SUBSTRING)) != 0;
+                            bool wrap = (flags & LVFI_WRAP) != 0;
+                            int start = f->iStart >= 0 && f->iStart < count ? f->iStart : 0;
+                            for (int k = 0; k < count; k++)
+                            {
+                                int i = start + k;
+                                if (i >= count) { if (!wrap) break; i -= count; }
+                                const wstring& name = rows[i].name;
+                                bool hit = partial
+                                    ? (int)name.size() >= len
+                                      && CompareStringOrdinal(name.c_str(), len, f->lvfi.psz, len, TRUE) == CSTR_EQUAL
+                                    : CompareStringOrdinal(name.c_str(), -1, f->lvfi.psz, -1, TRUE) == CSTR_EQUAL;
+                                if (hit) { found = i; break; }
+                            }
+                        }
+                        r = found;   // -1: no such name, the selection stays
+                        return true;
+                    }
                     case LVN_COLUMNCLICK:
                     {
                         NMLISTVIEW* c = (NMLISTVIEW*)n;

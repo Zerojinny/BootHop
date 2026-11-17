@@ -184,11 +184,15 @@ namespace wimsmith
         HWND pendingLabel = Label(w, L"", nullptr, color::Accent);
         HWND btnCancel = Button(w, L::T(L"ob.cancel_boot"));
         Tooltip(btnCancel, L::T(L"ob.cancel_boot_tip"));
+        // after [Remove]: the file removed, with [Undo], in place of the row above
+        // until the next change of the list or a boot
+        HWND removedLabel = Label(w, L"");
+        HWND btnUndo = Button(w, L::T(L"ob.undo"));
         HWND list = List(w, { { L::T(L"ob.col_name"), 220 }, { L::T(L"ob.col_type"), 60 }, { L::T(L"ob.col_size"), -90 },
             { L::T(L"ob.col_modified"), 130 }, { L::T(L"ob.col_folder"), 340 } });
-        HWND btnAdd = Button(w, L::T(L"ob.add")), btnRemove = Button(w, L::T(L"ob.remove"));
-        HWND btnBoot = Button(w, L::T(L"ob.boot")), btnClose = Button(w, L::T(L"ob.close"));
-        Primary(btnBoot, false);
+        AccName(list, L::T(L"ob.list_name"));
+        // the controls are made in the order of the screen (top to bottom), which
+        // is the order of Tab: the list, the options, the buttons
         // the right-click menu of Explorer on / off (menu.cpp)
         HWND chkMenu = Check(w, L::T(L"ob.menu_on"));
         SetChecked(chkMenu, ContextMenuOn());
@@ -202,16 +206,34 @@ namespace wimsmith
         HWND chkDel = Check(w, L::T(L"ob.delete_sdi"));
         SetChecked(chkDel, DeleteSdiSetting());
         Tooltip(chkDel, L::T(L"ob.delete_sdi_tip"));
+        HWND btnAdd = Button(w, L::T(L"ob.add")), btnRemove = Button(w, L::T(L"ob.remove"));
+        HWND btnBoot = Button(w, L::T(L"ob.boot")), btnClose = Button(w, L::T(L"ob.close"));
+        Primary(btnBoot, false);
         bool sdiOfWindows = !SystemBootSdi().empty();
         auto updateDel = [=] { Enable(chkDel, Checked(chkSdi) || !sdiOfWindows); };
         updateDel();
-        auto showPending = [=]
+        // the file removed last and its row, for [Undo] ("" = none)
+        wstring removedFile;
+        int removedAt = -1;
+        // the top row: the file just removed with [Undo], else the pending start
+        // with [Cancel it], else the hint
+        auto showPending = [=, &removedFile]
         {
-            wstring p = PendingBoot();
+            bool undo = !removedFile.empty();
+            wstring p = undo ? wstring() : PendingBoot();
+            if (undo) SetText(removedLabel, L::F(L"ob.removed", FileName(removedFile)));
             if (!p.empty()) SetText(pendingLabel, L::F(L"ob.pending", FileName(p), DirName(p)));
-            Show(hint, p.empty());
+            Show(removedLabel, undo);
+            Show(btnUndo, undo);
+            Show(hint, !undo && p.empty());
             Show(pendingLabel, !p.empty());
             Show(btnCancel, !p.empty());
+        };
+        auto forgetRemoved = [&removedFile, showPending]
+        {
+            if (removedFile.empty()) return;
+            removedFile.clear();
+            showPending();
         };
 
         auto update = [=] { bool on = ListSelected(list) >= 0; Enable(btnRemove, on); Enable(btnBoot, on); };
@@ -253,7 +275,7 @@ namespace wimsmith
                 last = at;
             }
             if (last < 0) return false;
-            if (added) save();
+            if (added) { save(); forgetRemoved(); }
             fill(last);
             return true;
         };
@@ -269,9 +291,26 @@ namespace wimsmith
         {
             int sel = ListSelected(list);
             if (sel < 0 || sel >= (int)files.size()) return;
+            // no question (the file itself stays): [Undo] / Ctrl+Z bring it back
+            removedFile = files[sel];
+            removedAt = sel;
             files.erase(files.begin() + sel);
             save();
             fill(sel);
+            showPending();
+            SetFocus(list);
+        };
+        auto undo = [&, list]
+        {
+            if (removedFile.empty()) return;
+            int at = std::max(0, std::min(removedAt, (int)files.size()));
+            bool seen = false;
+            for (const wstring& x : files) if (EqualsI(x, removedFile)) seen = true;
+            if (!seen) files.insert(files.begin() + at, removedFile);
+            removedFile.clear();
+            save();
+            fill(at);
+            showPending();
             SetFocus(list);
         };
         auto boot = [&, list]
@@ -280,6 +319,7 @@ namespace wimsmith
             if (sel < 0 || sel >= (int)files.size()) return;
             wstring f = files[sel];
             if (!FileExists(f)) { Info(L::F(L"ob.file_missing", f), MB_ICONWARNING); return; }
+            removedFile.clear();
             RunOneTimeBoot(f);
             fill(sel);   // the size may have changed (boot index written)
             showPending();
@@ -297,6 +337,8 @@ namespace wimsmith
             Move(hint, m, S(14), cw - 2 * m, S(22));
             Move(btnCancel, cw - m - bw, S(10), bw, bh);
             Move(pendingLabel, m, S(14), cw - 2 * m - bw - S(8), S(22));
+            Move(btnUndo, cw - m - bw, S(10), bw, bh);
+            Move(removedLabel, m, S(14), cw - 2 * m - bw - S(8), S(22));
             int by = ch - m - bh;
             // the options in a row of their own between the list and the buttons
             int oy = by - S(8) - S(22);
@@ -332,6 +374,7 @@ namespace wimsmith
             if (!SetDeleteSdiSetting(Checked(chkDel))) { Info(L::T(L"ob.setting_failed"), MB_ICONWARNING); SetChecked(chkDel, DeleteSdiSetting()); }
         });
         OnClick(btnCancel, cancelBoot);
+        OnClick(btnUndo, undo);
         OnChange(list, update);
         OnListDoubleClick(list, boot);
         OnListNotify(list, [=](NMHDR* n, LRESULT&) -> bool
@@ -340,6 +383,7 @@ namespace wimsmith
             WORD key = ((NMLVKEYDOWN*)n)->wVKey;
             if (key == VK_DELETE) remove();
             else if (key == VK_INSERT) add();
+            else if (key == 'Z' && GetKeyState(VK_CONTROL) < 0) undo();
             else return false;
             return true;
         });

@@ -7,8 +7,11 @@
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include <windowsx.h>
+#include <initguid.h>   // PROPID_ACC_* of oleacc.h are defined here (no lib has them)
+#include <oleacc.h>
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace ui
 {
@@ -83,7 +86,8 @@ namespace ui
             color::Button = RGB(0xE4, 0xE7, 0xEB); ButtonHover = RGB(0xD8, 0xDC, 0xE1);
             Border = RGB(0xB8, 0xBE, 0xC6); Line = RGB(0xD3, 0xD7, 0xDC); Footer = RGB(0xE6, 0xE8, 0xEB);
             Text = RGB(0x1E, 0x22, 0x27); Dim = RGB(0x5C, 0x63, 0x6C);
-            Accent = RGB(0x0E, 0x8A, 0x7F); AccentText = RGB(0xFF, 0xFF, 0xFF); AccentSoft = RGB(0x0A, 0x6E, 0x65);
+            // Accent: white on it 5.01:1, it on Back 4.55:1 (0E8A7F was 4.23 / 3.85)
+            Accent = RGB(0x0B, 0x7D, 0x73); AccentText = RGB(0xFF, 0xFF, 0xFF); AccentSoft = RGB(0x0A, 0x6E, 0x65);
             Danger = RGB(0xC6, 0x35, 0x2B); DangerText = RGB(0xFF, 0xFF, 0xFF);
             Selected = RGB(0xC8, 0xEC, 0xE7); Strong = RGB(0x00, 0x00, 0x00);
         }
@@ -100,6 +104,58 @@ namespace ui
         auto up = [a](int v) { return (int)(v + (255 - v) * a); };
         return RGB(up(GetRValue(c)), up(GetGValue(c)), up(GetBValue(c)));
     }
+
+    static COLORREF Darker(COLORREF c, float a)
+    {
+        auto down = [a](int v) { return (int)(v * (1 - a)); };
+        return RGB(down(GetRValue(c)), down(GetGValue(c)), down(GetBValue(c)));
+    }
+
+    // ---------- what screen readers get (MSAA dynamic annotation) ----------
+    // the controls drawn here have no role / state of their own (a check box
+    // is a plain window); names and descriptions are set the same way
+
+    static std::set<HWND> annotated;
+
+    static IAccPropServices* AccProps()
+    {
+        static IAccPropServices* s = nullptr;
+        static bool tried = false;
+        if (!tried)
+        {
+            tried = true;
+            if (FAILED(CoCreateInstance(__uuidof(CAccPropServices), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IAccPropServices), (void**)&s))) s = nullptr;
+        }
+        return s;
+    }
+
+    static void AccString(HWND h, const MSAAPROPID& prop, const wstring& text)
+    {
+        IAccPropServices* a = AccProps();
+        if (!a) return;
+        a->SetHwndPropStr(h, (DWORD)OBJID_CLIENT, CHILDID_SELF, prop, text.c_str());
+        annotated.insert(h);
+    }
+
+    static void AccNumber(HWND h, const MSAAPROPID& prop, LONG value)
+    {
+        IAccPropServices* a = AccProps();
+        if (!a) return;
+        VARIANT v = {};
+        v.vt = VT_I4;
+        v.lVal = value;
+        a->SetHwndProp(h, (DWORD)OBJID_CLIENT, CHILDID_SELF, prop, v);
+        annotated.insert(h);
+    }
+
+    static void AccClear(HWND h)
+    {
+        if (!annotated.erase(h)) return;
+        MSAAPROPID props[] = { PROPID_ACC_NAME, PROPID_ACC_DESCRIPTION, PROPID_ACC_ROLE, PROPID_ACC_STATE };
+        if (IAccPropServices* a = AccProps()) a->ClearHwndProps(h, (DWORD)OBJID_CLIENT, CHILDID_SELF, props, ARRAYSIZE(props));
+    }
+
+    void AccName(HWND h, const wstring& text) { AccString(h, PROPID_ACC_NAME, text); }
 
     static void Fire(HWND h, bool click)
     {
@@ -123,6 +179,7 @@ namespace ui
         boldRows.erase(h); listDouble.erase(h); listExtra.erase(h); keyHandlers.erase(h); scrollers.erase(h);
         for (auto it = timers.begin(); it != timers.end();) it = it->first.first == h ? timers.erase(it) : std::next(it);
         if (hovered == h) hovered = nullptr;
+        AccClear(h);
     }
 
     static void ForgetTree(HWND top)
@@ -175,7 +232,10 @@ namespace ui
         else if (kind)
         {
             COLORREF base = kind == 2 ? color::Danger : color::Accent;
-            fill = down ? Lighter(base, 0.3f) : hover ? Lighter(base, 0.15f) : base;
+            // hover / pressed away from the label color: lighter under the dark
+            // label of the dark theme, darker under the white one of the light theme
+            auto shade = [base](float a) { return DarkMode ? Lighter(base, a) : Darker(base, a); };
+            fill = down ? shade(0.3f) : hover ? shade(0.15f) : base;
             border = base;
             fore = kind == 2 ? color::DangerText : color::AccentText;
         }
@@ -188,6 +248,14 @@ namespace ui
         RECT r = d->rcItem;
         FillRect(d->hDC, &r, Brush(fill));
         FrameRect(d->hDC, &r, Brush(border));
+        // the focus of a filled button: a ring inside it in the label color
+        // (its border stays the fill color)
+        if (enabled && kind && (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT))
+        {
+            RECT f = r;
+            InflateRect(&f, -S(2), -S(2));
+            FrameRect(d->hDC, &f, Brush(fore));
+        }
         wchar_t text[256] = { 0 };
         GetWindowTextW(h, text, 256);
         SetBkMode(d->hDC, TRANSPARENT);
@@ -569,6 +637,21 @@ namespace ui
 
     static void SetCheckedCore(HWND h, bool on, bool fire);
 
+    // role and state for screen readers: a plain window has neither (it reads
+    // as "client"); set again at each change of check, focus or enabled
+    static void AccCheckState(HWND h, bool tell)
+    {
+        CheckState* s = StateOf(h);
+        if (!s) return;
+        LONG st = STATE_SYSTEM_FOCUSABLE;
+        if (s->checked) st |= STATE_SYSTEM_CHECKED;
+        if (!IsWindowEnabled(h)) st |= STATE_SYSTEM_UNAVAILABLE;
+        if (GetFocus() == h) st |= STATE_SYSTEM_FOCUSED;
+        AccNumber(h, PROPID_ACC_ROLE, s->radio ? ROLE_SYSTEM_RADIOBUTTON : ROLE_SYSTEM_CHECKBUTTON);
+        AccNumber(h, PROPID_ACC_STATE, st);
+        if (tell) NotifyWinEvent(EVENT_OBJECT_STATECHANGE, h, OBJID_CLIENT, CHILDID_SELF);
+    }
+
     static void UserToggle(HWND h)
     {
         CheckState* s = StateOf(h);
@@ -589,7 +672,8 @@ namespace ui
         bool en = IsWindowEnabled(h) != 0, hover = hovered == h;
         int box = S(14), y = (rc.bottom - box) / 2;
         RECT b = { 0, y, box, y + box };
-        COLORREF edge = !en ? color::Line : (s->checked ? color::Accent : hover ? color::Dim : color::Border);
+        // an unchecked box in Dim (7.18:1 dark, 5.52:1 light on Back; Border was 1.54 / 1.70)
+        COLORREF edge = !en ? color::Line : (s->checked ? color::Accent : hover ? color::Text : color::Dim);
         if (s->radio)
         {
             HPEN pen = CreatePen(PS_SOLID, 1, edge);
@@ -635,7 +719,7 @@ namespace ui
             fr.bottom = rc.bottom - fr.top;
             fr.left -= 2;
             fr.right = std::min(fr.right + 2, rc.right);
-            FrameRect(dc, &fr, Brush(color::Border));
+            FrameRect(dc, &fr, Brush(color::Dim));   // Border was 1.54:1 on Back: not seen
         }
         SelectObject(dc, of);
         BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
@@ -691,6 +775,7 @@ namespace ui
         case WM_KILLFOCUS:
         case WM_ENABLE:
             InvalidateRect(h, nullptr, FALSE);
+            AccCheckState(h, m == WM_ENABLE);
             return 0;
         case WM_SETTEXT:
         {
@@ -728,6 +813,7 @@ namespace ui
         if (!s || s->checked == on) return;
         s->checked = on;
         InvalidateRect(h, nullptr, FALSE);
+        AccCheckState(h, true);
         if (s->radio && on) EnumChildWindows(GetParent(h), UncheckSibling, (LPARAM)h);
         if (fire) Fire(h, false);
     }
@@ -880,7 +966,7 @@ namespace ui
     struct ProgressState
     {
         int value = 0, phase = 0;
-        bool marquee = false;
+        bool marquee = false, still = false;   // still: animations of Windows off
     };
 
     static ProgressState* ProgressOf(HWND h) { return (ProgressState*)GetWindowLongPtrW(h, GWLP_USERDATA); }
@@ -914,7 +1000,8 @@ namespace ui
             if (s->marquee)
             {
                 int w = std::max(S(40), (int)rc.right / 4);
-                f.left = (int)((rc.right + w) * (s->phase / 120.0)) - w;
+                // without animations a block that stands in the middle
+                f.left = s->still ? ((int)rc.right - w) / 2 : (int)((rc.right + w) * (s->phase / 120.0)) - w;
                 f.right = f.left + w;
             }
             else f.right = rc.right * s->value / 100;
@@ -938,7 +1025,12 @@ namespace ui
         ProgressState* s = ProgressOf(p);
         if (s->marquee == on) return;
         s->marquee = on;
-        if (on) ::SetTimer(p, 1, 30, nullptr); else ::KillTimer(p, 1);
+        // "Animation effects" of Windows off (Settings > Accessibility > Visual
+        // effects): no moving bar; the text of the window tells it is working
+        BOOL anim = TRUE;
+        if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0)) anim = TRUE;
+        s->still = on && !anim;
+        if (on && anim) ::SetTimer(p, 1, 30, nullptr); else ::KillTimer(p, 1);
         InvalidateRect(p, nullptr, FALSE);
     }
 
@@ -1393,6 +1485,7 @@ namespace ui
         CheckState* s = StateOf(h);
         s->radio = radio;
         s->group = group;
+        AccCheckState(h, false);
         return h;
     }
 
@@ -1420,8 +1513,9 @@ namespace ui
         case CDDS_PREPAINT:
             return CDRF_NOTIFYITEMDRAW;
         case CDDS_ITEMPREPAINT:
-            // a selected row is drawn cell by cell below (the theme would draw it blue)
-            if (ListView_GetItemState(list, row, LVIS_SELECTED)) return CDRF_NOTIFYSUBITEMDRAW;
+            // a selected row is drawn cell by cell below (the theme would draw it blue),
+            // its marks after it (CDDS_ITEMPOSTPAINT)
+            if (ListView_GetItemState(list, row, LVIS_SELECTED)) return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
             cd->clrTextBk = color::Panel;
             cd->clrText = color::Text;
             if (bold()) { SelectObject(cd->nmcd.hdc, FontBold); return CDRF_NEWFONT; }
@@ -1468,6 +1562,22 @@ namespace ui
             SelectObject(dc, o);
             return CDRF_SKIPDEFAULT;
         }
+        case CDDS_ITEMPOSTPAINT:
+        {
+            // the selected row is not told by its tone alone (Selected on Panel is
+            // only 1.30:1): a bar in the accent color at its leading edge, and a
+            // frame around it while the list has the focus (no other focus mark:
+            // UISF_HIDEFOCUS)
+            if (!ListView_GetItemState(list, row, LVIS_SELECTED)) return CDRF_DODEFAULT;
+            RECT whole;
+            ListView_GetItemRect(list, row, &whole, LVIR_BOUNDS);
+            HDC dc = cd->nmcd.hdc;
+            RECT bar = whole;
+            bar.right = bar.left + S(3);
+            FillRect(dc, &bar, Brush(color::Accent));
+            if (GetFocus() == list) FrameRect(dc, &whole, Brush(color::Dim));
+            return CDRF_DODEFAULT;
+        }
         }
         return CDRF_DODEFAULT;
     }
@@ -1476,6 +1586,13 @@ namespace ui
     // its WM_DRAWITEM goes to the list, its parent
     static LRESULT CALLBACK ListSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
     {
+        if (m == WM_SETFOCUS || m == WM_KILLFOCUS)
+        {
+            // the focus frame of the selected row (ListDraw) comes and goes
+            LRESULT r = DefSubclassProc(h, m, wp, lp);
+            InvalidateRect(h, nullptr, FALSE);
+            return r;
+        }
         if (m == WM_DRAWITEM)
         {
             const DRAWITEMSTRUCT* d = (const DRAWITEMSTRUCT*)lp;
@@ -1625,6 +1742,9 @@ namespace ui
         ti.lpszText = (LPWSTR)text.c_str();
         SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, S(520));
+        // a tooltip shows only under the mouse: the same text is the description
+        // a screen reader reads when the control gets the focus
+        AccString(control, PROPID_ACC_DESCRIPTION, text);
         SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
     }
 
@@ -1756,6 +1876,41 @@ namespace ui
     {
         HWND o = ActiveOwner();
         return MessageBoxW(o, text.c_str(), L"BootHop", MB_YESNO | icon | Front(o)) == IDYES;
+    }
+
+    // without a window: to the front, as MB_SETFOREGROUND | MB_TOPMOST does
+    static HRESULT CALLBACK ConfirmProc(HWND h, UINT n, WPARAM, LPARAM, LONG_PTR front)
+    {
+        if (n == TDN_CREATED && front)
+        {
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetForegroundWindow(h);
+        }
+        return S_OK;
+    }
+
+    bool Confirm(const wstring& text, UINT icon, const wstring& yes, const wstring& no)
+    {
+        HWND o = ActiveOwner();
+        TASKDIALOG_BUTTON b[2] = { { 100, yes.c_str() }, { 101, no.c_str() } };
+        TASKDIALOGCONFIG c = { sizeof c };
+        c.hwndParent = o;
+        c.hInstance = Inst;
+        // TDF_SIZE_TO_CONTENT: as wide as the longest line, so a long path is
+        // shown whole (a narrow task dialog cuts it in the middle with "...")
+        c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT;
+        c.pszWindowTitle = L"BootHop";
+        c.pszMainIcon = icon == MB_ICONWARNING ? TD_WARNING_ICON : icon == MB_ICONERROR ? TD_ERROR_ICON
+            : icon == MB_ICONINFORMATION ? TD_INFORMATION_ICON : nullptr;
+        c.pszContent = text.c_str();
+        c.cButtons = 2;
+        c.pButtons = b;
+        c.nDefaultButton = 100;
+        c.pfCallback = ConfirmProc;
+        c.lpCallbackData = o ? 0 : 1;
+        int pressed = 0;
+        if (FAILED(TaskDialogIndirect(&c, &pressed, nullptr, nullptr))) return YesNo(text, icon);
+        return pressed == 100;   // Esc / the close box: IDCANCEL
     }
 
     void OnKeys(HWND top, Fn ok, Fn cancel) { keyHandlers[top] = std::make_pair(ok, cancel); }

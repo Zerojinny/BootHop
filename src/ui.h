@@ -120,7 +120,8 @@ namespace ui
     void ListSelect(HWND list, int index);
     void OnListDoubleClick(HWND list, Fn f);          // OnChange: the selection
     HWND Progress(HWND parent);
-    void Tooltip(HWND control, const wstring& text);
+    void Tooltip(HWND control, const wstring& text);    // also the description for screen readers
+    void AccName(HWND h, const wstring& text);          // the name a screen reader reads (a list, ...)
 
     void SetColor(HWND label, COLORREF fore);
     wstring GetText(HWND h);
@@ -166,6 +167,9 @@ namespace ui
     // ---- messages and dialogs ----
     void Info(const wstring& text, UINT icon = MB_ICONINFORMATION);
     bool YesNo(const wstring& text, UINT icon = MB_ICONQUESTION);
+    // a question whose buttons say what they do (a task dialog): true = yes;
+    // MB_ICONQUESTION shows no icon
+    bool Confirm(const wstring& text, UINT icon, const wstring& yes, const wstring& no);
     // Enter / Esc in a window (IsDialogMessage sends IDOK / IDCANCEL)
     void OnKeys(HWND top, Fn ok, Fn cancel);
     // a window as a modal dialog over Main: returns the value given to EndModal (0 = closed)
