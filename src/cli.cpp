@@ -81,7 +81,8 @@ namespace wimsmith
         }
         if (cmd != L"/boot") { Print(L::F(L"cli.unknown", args[0]), true); rc = Usage(true); return true; }
 
-        // /boot <file> [/index N] [/restart] [/copysdi [/deletesdi]]. The command
+        // /boot <file> [/index N] [/restart] [/copysdi [/deletesdi]]
+        // [/child [/deletechild]]. The command
         // line is used on its own (without BootHop.exe): it reads no setting the
         // window saves and no BootHop.ini; boot.sdi is the one of Windows unless
         // /copysdi is given, a copied one is deleted after the restart with /deletesdi
@@ -93,6 +94,8 @@ namespace wimsmith
             if (a == L"/restart") o.restart = true;
             else if (a == L"/copysdi") o.copySdi = true;
             else if (a == L"/deletesdi") o.deleteSdi = true;
+            else if (a == L"/child") o.child = true;
+            else if (a == L"/deletechild") o.child = o.deleteChild = true;   // never the file itself
             else if (a == L"/index" && n + 1 < args.size())
             {
                 o.index = _wtoi(args[++n].c_str());

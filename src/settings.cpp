@@ -32,31 +32,29 @@ namespace wimsmith
     // the settings BootHop changes itself (BootHop.ini is only read)
     static const wchar_t* const RegKey = L"Software\\BootHop";
 
-    bool CopySdiSetting()
+    static bool Flag(const wchar_t* name, bool fallback)
     {
         DWORD v = 0, size = sizeof v;
-        if (RegGetValueW(HKEY_CURRENT_USER, RegKey, L"CopySdi", RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS) return false;
-        return v == 1;
+        return RegGetValueW(HKEY_CURRENT_USER, RegKey, name, RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS ? v == 1 : fallback;
     }
 
-    bool SetCopySdiSetting(bool on)
+    static bool SetFlag(const wchar_t* name, bool on)
     {
         DWORD v = on ? 1 : 0;
-        return RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"CopySdi", REG_DWORD, &v, sizeof v) == ERROR_SUCCESS;
+        return RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, name, REG_DWORD, &v, sizeof v) == ERROR_SUCCESS;
     }
 
-    bool DeleteSdiSetting()
-    {
-        DWORD v = 0, size = sizeof v;
-        if (RegGetValueW(HKEY_CURRENT_USER, RegKey, L"DeleteSdi", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) return v == 1;
-        return GetSetting(L"delete_sdi", L"0") == L"1";   // before the check box: BootHop.ini
-    }
+    bool CopySdiSetting() { return Flag(L"CopySdi", false); }
+    bool SetCopySdiSetting(bool on) { return SetFlag(L"CopySdi", on); }
+    bool DeleteSdiSetting() { return Flag(L"DeleteSdi", GetSetting(L"delete_sdi", L"0") == L"1"); }   // before the check box: BootHop.ini
+    bool SetDeleteSdiSetting(bool on) { return SetFlag(L"DeleteSdi", on); }
+    bool ChildVhdSetting() { return Flag(L"ChildVhd", false); }
+    bool SetChildVhdSetting(bool on) { return SetFlag(L"ChildVhd", on); }
+    bool DeleteChildSetting() { return Flag(L"DeleteChild", true); }
+    bool SetDeleteChildSetting(bool on) { return SetFlag(L"DeleteChild", on); }
 
-    bool SetDeleteSdiSetting(bool on)
-    {
-        DWORD v = on ? 1 : 0;
-        return RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"DeleteSdi", REG_DWORD, &v, sizeof v) == ERROR_SUCCESS;
-    }
+    bool ConfirmBootSetting() { return Flag(L"ConfirmBoot", true); }
+    bool SetConfirmBootSetting(bool on) { return SetFlag(L"ConfirmBoot", on); }
 
     bool FirmwareUefi()
     {

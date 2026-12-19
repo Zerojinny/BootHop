@@ -8,6 +8,8 @@
 #include "settings.h"
 #include "ui.h"
 #include "wimg.h"
+#include <initguid.h>   // VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT is defined here
+#include <virtdisk.h>
 #include <shellapi.h>
 #include <winternl.h>
 
@@ -33,6 +35,27 @@ namespace wimsmith
         return true;
     }
 
+    // the question before the boot entry is made. The user can turn it off, but
+    // not where the file itself is changed (always)
+    static bool AskMake(const wstring& text, bool always)
+    {
+        if (quiet || (!always && !ConfirmBootSetting())) return true;
+        bool hide = false;
+        if (!Confirm(text, MB_ICONQUESTION, L::T(L"rb.make_entry"), L::T(L"bk.btn_cancel"), L::T(L"rb.dont_show"), always ? nullptr : &hide)) return false;
+        if (hide) SetConfirmBootSetting(false);
+        return true;
+    }
+
+    // a warning that files saved in the child of a VHD would be lost: the
+    // command line does not count it as "yes", it stops
+    static bool AskLoss(const wstring& text)
+    {
+        if (!quiet) return Confirm(text, MB_ICONWARNING, L::T(L"rb.go_on"), L::T(L"bk.btn_cancel"));
+        Print(text, true);
+        Print(L::T(L"cli.child_stop"), true);
+        return false;
+    }
+
     wstring RunShutdown(bool restart)
     {
         wstring args = wstring(restart ? L"/r" : L"/s") + L" /t 0 /d p:0:0";
@@ -54,6 +77,7 @@ namespace wimsmith
     // the boot time, so the file stays until a real restart.
     static const wchar_t* RunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     static const wchar_t* CleanupValue = L"BootHop.DeleteBootSdi";
+    static const wchar_t* ChildValue = L"BootHop.DeleteChild";   // the same for the child of a VHD
 
     // the time this Windows started (100 ns since 1601), 0 = unknown
     static unsigned long long BootTime()
@@ -66,6 +90,22 @@ namespace wimsmith
         if (!query || query(3 /* SystemTimeOfDayInformation */, &t, sizeof t, nullptr) < 0) return 0;
         return (unsigned long long)t.BootTime.QuadPart;
     }
+
+    // then: an earlier BootTime(); some seconds apart when the clock was set
+    static bool SameBoot(unsigned long long then)
+    {
+        unsigned long long now = BootTime(), diff = now > then ? now - then : then - now;
+        return then != 0 && diff < 10ULL * 10000000ULL;
+    }
+
+    // the child of a VHD: "<name>.boothop.vhdx" next to it
+    static bool IsChild(const wstring& file)
+    {
+        wstring ext = FileExt(file);
+        return (EqualsI(ext, L".vhd") || EqualsI(ext, L".vhdx")) && EqualsI(FileExt(FileStem(file)), L".boothop");
+    }
+
+    static wstring ChildPath(const wstring& vhd) { return Combine(DirName(vhd), FileStem(vhd) + L".boothop" + FileExt(vhd)); }
 
     bool DeleteSdiAfterBoot() { return DeleteSdiSetting(); }
 
@@ -101,25 +141,87 @@ namespace wimsmith
         return file;
     }
 
-    static void ScheduleSdiCleanup(const wstring& sdi)
+    // the serial number of the volume a file is on, "" = not ready
+    static wstring VolumeSerial(const wstring& file)
+    {
+        DWORD serial = 0;
+        return GetVolumeInformationW(Root(file).c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0) ? std::to_wstring(serial) : wstring();
+    }
+
+    // sdi: the copied boot.sdi, or the child of a VHD
+    static void ScheduleCleanup(const wstring& sdi)
     {
         unsigned long long boot = BootTime();
         if (boot == 0) return;
-        wstring cmd = L"\"" + GuiExe() + L"\" --cleanup \"" + sdi + L"\" " + std::to_wstring(boot);
-        RegSetKeyValueW(HKEY_CURRENT_USER, RunKey, CleanupValue, REG_SZ, cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+        wstring cmd = L"\"" + GuiExe() + L"\" --cleanup \"" + sdi + L"\" " + std::to_wstring(boot) + L" " + VolumeSerial(sdi);
+        RegSetKeyValueW(HKEY_CURRENT_USER, RunKey, IsChild(sdi) ? ChildValue : CleanupValue, REG_SZ, cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
     }
 
-    int RunSdiCleanup(const wstring& sdi, const wstring& bootTime)
+    int RunSdiCleanup(const wstring& sdi, const wstring& bootTime, const wstring& volume)
     {
-        unsigned long long then = wcstoull(bootTime.c_str(), nullptr, 10), now = BootTime();
-        if (now == 0) return 1;
-        // the same start (some seconds apart when the clock was set): later again
-        unsigned long long diff = now > then ? now - then : then - now;
-        if (then != 0 && diff < 10ULL * 10000000ULL) return 0;
-        // only a file named boot.sdi; it may be gone already
-        if (EqualsI(FileName(sdi), L"boot.sdi") && FileExists(sdi)) DeleteFileW(sdi.c_str());
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, RunKey, CleanupValue);
+        if (BootTime() == 0) return 1;
+        if (SameBoot(wcstoull(bootTime.c_str(), nullptr, 10))) return 0;   // not restarted yet: later again
+        // the drive is not there, or another one has its letter: at a later logon
+        if (!volume.empty() && VolumeSerial(sdi) != volume) return 0;
+        // only a file named boot.sdi or a child; it may be gone already. Not deleted (in
+        // use, no rights): the Run value stays, so the next logon tries again
+        bool child = IsChild(sdi);
+        if ((child || EqualsI(FileName(sdi), L"boot.sdi")) && FileExists(sdi) && !DeleteFileW(sdi.c_str())) return 1;
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, RunKey, child ? ChildValue : CleanupValue);
         return 0;
+    }
+
+    // the child that is to be deleted after the restart (the Run value ChildValue)
+    struct Scheduled { wstring file; unsigned long long boot = 0; wstring volume; };
+
+    // "<exe>" --cleanup "<file>" <boot time> <volume serial>
+    static Scheduled ParseCleanup(const wstring& command)
+    {
+        Scheduled s;
+        int n = 0;
+        LPWSTR* a = command.empty() ? nullptr : CommandLineToArgvW(command.c_str(), &n);
+        if (!a) return s;
+        if (n == 5 && IsChild(a[2])) { s.file = a[2]; s.boot = wcstoull(a[3], nullptr, 10); s.volume = a[4]; }
+        LocalFree(a);
+        return s;
+    }
+
+    static Scheduled ScheduledChild()
+    {
+        wchar_t b[2048];
+        DWORD size = sizeof b;
+        return ParseCleanup(RegGetValueW(HKEY_CURRENT_USER, RunKey, ChildValue, RRF_RT_REG_SZ, nullptr, b, &size) == ERROR_SUCCESS ? b : L"");
+    }
+
+    // the next start is from booted now ("" = cancelled): the child of an earlier
+    // job that was to be deleted is not used any more and goes at once; booted
+    // itself is deleted after the restart (del) or kept
+    static void SettleChild(const wstring& booted, bool del)
+    {
+        Scheduled old = ScheduledChild();
+        if (!old.file.empty() && !EqualsI(old.file, booted) && VolumeSerial(old.file) == old.volume
+            && FileExists(old.file) && !DeleteFileW(old.file.c_str()) && !del) return;   // in use: after the restart
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, RunKey, ChildValue);
+        if (del) ScheduleCleanup(booted);
+    }
+
+    // an empty differencing disk on parent; "" = made, else the error. Made here,
+    // not in the helper: no elevation is needed, and the user can delete the file
+    static wstring CreateChild(const wstring& parent, const wstring& child)
+    {
+        typedef DWORD(WINAPI* CreateFn)(PVIRTUAL_STORAGE_TYPE, PCWSTR, VIRTUAL_DISK_ACCESS_MASK, PSECURITY_DESCRIPTOR, CREATE_VIRTUAL_DISK_FLAG, ULONG, PCREATE_VIRTUAL_DISK_PARAMETERS, LPOVERLAPPED, PHANDLE);
+        HMODULE m = LoadLibraryExW(L"virtdisk.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CreateFn create = m ? (CreateFn)GetProcAddress(m, "CreateVirtualDisk") : nullptr;
+        if (!create) return L"virtdisk.dll: " + ErrorMessage(GetLastError());
+        VIRTUAL_STORAGE_TYPE st = { (ULONG)(EqualsI(FileExt(child), L".vhd") ? VIRTUAL_STORAGE_TYPE_DEVICE_VHD : VIRTUAL_STORAGE_TYPE_DEVICE_VHDX), VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
+        CREATE_VIRTUAL_DISK_PARAMETERS p = {};   // sizes 0: those of the parent
+        p.Version = CREATE_VIRTUAL_DISK_VERSION_2;
+        p.Version2.ParentPath = parent.c_str();
+        HANDLE h = nullptr;
+        DWORD e = create(&st, child.c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr, CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &p, nullptr, &h);
+        if (e != ERROR_SUCCESS) return ErrorMessage(e);
+        CloseHandle(h);
+        return wstring();
     }
 
     static wstring Gb(long long bytes)
@@ -129,39 +231,22 @@ namespace wimsmith
         return b;
     }
 
-    // n bytes of a file from offset (from the end when offset < 0); "" = not read
-    static std::string ReadAt(const wstring& file, long long offset, DWORD n)
+    // n bytes of a file from offset (from the end when offset < 0), fewer at
+    // the end of the file; returns 0 or the error of Windows
+    static DWORD ReadAt(const wstring& file, long long offset, DWORD n, std::string& b)
     {
+        b.clear();
         HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return std::string();
-        std::string b(n, '\0');
+        if (h == INVALID_HANDLE_VALUE) return GetLastError();
+        b.resize(n);
         LARGE_INTEGER at;
         at.QuadPart = offset;
         DWORD got = 0;
-        bool ok = SetFilePointerEx(h, at, nullptr, offset < 0 ? FILE_END : FILE_BEGIN) && ReadFile(h, &b[0], n, &got, nullptr) && got == n;
+        bool ok = SetFilePointerEx(h, at, nullptr, offset < 0 ? FILE_END : FILE_BEGIN) && ReadFile(h, &b[0], n, &got, nullptr);
+        DWORD e = ok ? 0 : GetLastError();
         CloseHandle(h);
-        return ok ? b : std::string();
-    }
-
-    // the header of the file before anything else reads it (wimgapi only says
-    // ERROR_BAD_FORMAT, e.g. for an empty file: seen 2026-11-12):
-    // .wim "MSWIM\0\0\0" (also a split part / ESD), .vhdx "vhdxfile",
-    // .vhd the footer "conectix" in its last 512 bytes (511 in old ones).
-    // "" = it looks right, else the language key of the problem
-    static const wchar_t* BadHeader(const wstring& file)
-    {
-        long long size = FileSize(file);
-        if (size <= 0) return L"rb.empty_file";
-        wstring ext = FileExt(file);
-        if (EqualsI(ext, L".wim")) return ReadAt(file, 0, 8) == std::string("MSWIM\0\0\0", 8) ? nullptr : L"rb.bad_header";
-        if (EqualsI(ext, L".vhdx")) return ReadAt(file, 0, 8) == "vhdxfile" ? nullptr : L"rb.bad_header";
-        if (EqualsI(ext, L".vhd"))
-        {
-            if (size < 512) return L"rb.bad_header";
-            std::string tail = ReadAt(file, -512, 512);
-            return tail.find("conectix") != std::string::npos ? nullptr : L"rb.bad_header";
-        }
-        return nullptr;
+        b.resize(got);
+        return e;
     }
 
     static wstring TypeName(const wstring& file)
@@ -170,6 +255,26 @@ namespace wimsmith
         if (!t.empty()) t = t.substr(1);
         for (wchar_t& c : t) c = (wchar_t)towupper(c);
         return t;
+    }
+
+    // the header of the file before anything else reads it (wimgapi only says
+    // ERROR_BAD_FORMAT, e.g. for an empty file: seen 2026-11-12):
+    // .wim "MSWIM\0\0\0" (also a split part / ESD), .vhdx "vhdxfile",
+    // .vhd the footer "conectix" in its last 512 bytes (511 in old ones).
+    // "" = it looks right, else the text to show; a file that cannot be read
+    // (in use, no rights) gets the error of Windows, not "wrong header"
+    static wstring HeaderProblem(const wstring& file)
+    {
+        long long size = FileSize(file);
+        if (size == 0) return L::F(L"rb.empty_file", file, TypeName(file));
+        wstring ext = FileExt(file);
+        bool vhd = EqualsI(ext, L".vhd");
+        std::string b;
+        DWORD e = vhd && size >= 512 ? ReadAt(file, -512, 512, b) : ReadAt(file, 0, 8, b);
+        if (e != 0) return L::F(L"fd.read_failed", file, ErrorMessage(e));
+        bool ok = vhd ? size >= 512 && b.find("conectix") != std::string::npos
+            : b == (EqualsI(ext, L".vhdx") ? std::string("vhdxfile") : std::string("MSWIM\0\0\0", 8));
+        return ok ? wstring() : L::F(L"rb.bad_header", file, TypeName(file));
     }
 
     // the image to start: a list when the file has more than one (the boot image first chosen)
@@ -216,6 +321,20 @@ namespace wimsmith
         return (int)ERROR_CANCELLED;
     }
 
+    // job.ini: one line per value; without control characters (a line break in
+    // the name of an image would add a line, i.e. another key)
+    static wstring JobText(const Job& values)
+    {
+        wstring text;
+        for (const auto& kv : values)
+        {
+            text += kv.first + L" = ";
+            for (wchar_t c : kv.second) if (c >= 32) text += c;
+            text += L"\r\n";
+        }
+        return text;
+    }
+
     // the elevated helper with job.ini in a new work folder; a small window while
     // it runs. false = not started (UAC cancelled: nothing to tell)
     // working: the language key of the line while it runs
@@ -229,9 +348,7 @@ namespace wimsmith
         swprintf_s(stamp, L"%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
         workDir = Combine(Combine(tmp, L"BootHop_job"), stamp);
         CreateDirs(workDir);
-        wstring text;
-        for (const auto& kv : values) text += kv.first + L" = " + kv.second + L"\r\n";
-        if (!WriteBytes(Combine(workDir, L"job.ini"), ToUtf8(text))) throw HelperError{ L"job.ini: " + ErrorMessage(GetLastError()) };
+        if (!WriteBytes(Combine(workDir, L"job.ini"), ToUtf8(JobText(values)))) throw HelperError{ L"job.ini: " + ErrorMessage(GetLastError()) };
 
         // BootHop.exe when it is there (the helper needs no console). Without it
         // BootHop.com itself: the class comfile has no "runas" (ERROR_NO_ASSOCIATION),
@@ -289,16 +406,30 @@ namespace wimsmith
         if (!ReadBytes(Combine(workDir, L"status.txt"), bytes)) return wstring();
         std::vector<wstring> lines;
         for (const wstring& l : SplitLines(FromUtf8(bytes)))
-            if (!l.empty() && l.compare(0, 2, L"P ") != 0) lines.push_back(l.compare(0, 5, L"EXIT ") == 0 ? l.substr(5) : l);
+            if (!l.empty() && l.compare(0, 2, L"P ") != 0 && l.compare(0, 6, L"STATE ") != 0) lines.push_back(l.compare(0, 5, L"EXIT ") == 0 ? l.substr(5) : l);
         wstring r;
         for (size_t n = lines.size() > 12 ? lines.size() - 12 : 0; n < lines.size(); n++) r += lines[n] + L"\r\n";
         return TrimEnd(r);
     }
 
-    // the end of a successful job: the work folder deleted, "restart now?"
-    static void Succeeded(const wstring& file, const wstring& workDir)
+    // the end of a failed job. "STATE none": the entry of an earlier job was
+    // deleted before the new one failed, so nothing is pending any more
+    static int Failed(DWORD code, const wstring& workDir)
+    {
+        std::string bytes;
+        ReadBytes(Combine(workDir, L"status.txt"), bytes);
+        for (const wstring& l : SplitLines(FromUtf8(bytes))) if (l == L"STATE none") ClearPendingBoot();
+        Tell(L::F(L"rb.failed", (long long)(int)code, StatusText(workDir), workDir), MB_ICONERROR);
+        return (int)code;
+    }
+
+    // the end of a successful job: the work folder deleted, "restart now?".
+    // Returns the exit code: 1 = the restart asked for with /restart failed.
+    // booted: the file itself, or its child (delChild: deleted after the restart)
+    static int Succeeded(const wstring& file, const wstring& workDir, const wstring& booted, bool delChild = false)
     {
         SetPendingBoot(file);
+        SettleChild(booted, delChild);
         try
         {
             DeleteTree(workDir);
@@ -309,16 +440,18 @@ namespace wimsmith
         if (quiet)
         {
             Print(L::F(L"cli.done", file), false);
-            if (!quiet->restart) return;
+            if (!quiet->restart) return 0;
             wstring e = RunShutdown(true);
-            if (!e.empty()) Print(L::F(L"bk.after_failed", L::T(L"bk.after_restart"), e), true);
-            return;
+            if (e.empty()) return 0;
+            Print(L::F(L"bk.after_failed", L::T(L"bk.after_restart"), e), true);
+            return 1;
         }
         if (Confirm(L::F(L"rb.done", file), MB_ICONQUESTION, L::T(L"rb.restart_now"), L::T(L"rb.restart_later")))
         {
             wstring e = RunShutdown(true);
             if (!e.empty()) Info(L::F(L"bk.after_failed", L::T(L"bk.after_restart"), e), MB_ICONERROR);
         }
+        return 0;
     }
 
     // a .vhd / .vhdx: Windows in it started natively once (helper mode vhdboot:
@@ -331,21 +464,49 @@ namespace wimsmith
         if (!EqualsI(fs, L"NTFS")) { Tell(L::F(L"vb.not_ntfs", vhd, fs.empty() ? wstring(L"-") : fs), MB_ICONWARNING); return 1; }
         // Windows does not support native VHD boot from a BitLocker drive
         if (BitLockerOn(root[0]) && !Ask(L::F(L"vb.bitlocker", vhd, root.substr(0, 2)), MB_ICONWARNING, L"rb.go_on")) return 0;
-        if (!Ask(L::F(L"vb.confirm", vhd, Gb(FileSize(vhd))), MB_ICONQUESTION, L"rb.make_entry")) return 0;
+        // a child (a differencing disk) instead of the file itself: the changes go
+        // into the child. One that is there is used again when children are kept;
+        // when they are deleted after the restart each start gets a new one
+        bool child = quiet ? quiet->child : ChildVhdSetting();
+        bool del = quiet ? quiet->deleteChild : DeleteChildSetting();
+        wstring childFile = ChildPath(vhd);
+        bool there = FileExists(childFile), renew = false;
+        if (IsChild(vhd)) child = there = false;   // a kept child chosen itself
+        Scheduled old = ScheduledChild();
+        bool disposable = EqualsI(old.file, childFile);
+        if (!child)
+        {
+            del = false;
+            // a changed parent makes its child useless
+            if (there && !disposable && !AskLoss(L::F(L"vb.has_child", vhd, childFile))) return quiet ? 1 : 0;
+        }
+        else if (there && del && !(disposable && SameBoot(old.boot)))   // made in this session: not started yet
+        {
+            if (!disposable && !AskLoss(L::F(L"vb.child_renew", childFile))) return quiet ? 1 : 0;
+            renew = true;
+        }
+        bool make = child && (!there || renew);
+        wstring text = L::F(L"vb.confirm", vhd, Gb(FileSize(vhd)));
+        if (child) text += L"\r\n\r\n" + L::F(make ? L"vb.confirm_child" : L"vb.confirm_child_again", childFile)
+            + L"\r\n" + L::T(del ? L"vb.confirm_child_delete" : L"vb.confirm_child_keep");
+        if (!AskMake(text, false)) return 0;
+        if (make)
+        {
+            wstring err = renew && !DeleteFileW(childFile.c_str()) ? ErrorMessage(GetLastError()) : CreateChild(vhd, childFile);
+            if (!err.empty()) { Tell(L::F(L"vb.child_failed", childFile, err), MB_ICONERROR); return 1; }
+        }
+        // not started: the new child is not left behind
+        auto undo = [&] { if (make) DeleteFileW(childFile.c_str()); };
+        const wstring& booted = child ? childFile : vhd;
         wstring workDir;
         DWORD code = 0;
         try
         {
-            if (!RunElevated({ { L"mode", L"vhdboot" }, { L"vhd", vhd }, { L"name", FileStem(vhd) } }, workDir, code)) return Cancelled();
+            if (!RunElevated({ { L"mode", L"vhdboot" }, { L"vhd", booted }, { L"name", FileStem(vhd) } }, workDir, code)) { undo(); return Cancelled(); }
         }
-        catch (const HelperError& e) { Tell(L::F(L"rb.failed", wstring(L"-"), e.msg, workDir), MB_ICONERROR); return 1; }
-        if (code != 0)
-        {
-            Tell(L::F(L"rb.failed", (long long)(int)code, StatusText(workDir), workDir), MB_ICONERROR);
-            return (int)code;
-        }
-        Succeeded(vhd, workDir);
-        return 0;
+        catch (const HelperError& e) { undo(); Tell(L::F(L"rb.failed", wstring(L"-"), e.msg, workDir), MB_ICONERROR); return 1; }
+        if (code != 0) { undo(); return Failed(code, workDir); }
+        return Succeeded(vhd, workDir, booted, del);
     }
 
     int RunOneTimeBoot(const wstring& wim)
@@ -357,7 +518,8 @@ namespace wimsmith
         UINT type = root.size() == 3 ? DriveTypeOf(root[0]) : DRIVE_REMOTE;
         if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) { Tell(L::F(L"rb.not_local", wim), MB_ICONWARNING); return 1; }
         if (!FileExists(wim)) { Tell(L::F(L"ob.file_missing", wim), MB_ICONWARNING); return 1; }
-        if (const wchar_t* bad = BadHeader(wim)) { Tell(L::F(bad, wim, TypeName(wim)), MB_ICONWARNING); return 1; }
+        wstring bad = HeaderProblem(wim);
+        if (!bad.empty()) { Tell(bad, MB_ICONWARNING); return 1; }
         if (vhd) return RunVhdBoot(wim);
 
         // wimgapi.dll of Windows (wimg.cpp); reading needs no elevation
@@ -428,7 +590,7 @@ namespace wimsmith
         if (setBoot) text += L"\r\n\r\n" + (f.BootIndex > 0 ? L::F(L"rb.confirm_set_boot", f.BootIndex, index) : L::F(L"rb.confirm_set_boot_none", index));
         bool copySdi = sdiNextToWim && !FileExists(sdi);
         if (copySdi) text += L"\r\n\r\n" + L::F(L"rb.confirm_sdi", sdi) + (wantDelete ? L"\r\n" + L::T(L"rb.confirm_sdi_delete") : wstring());
-        if (!Ask(text, MB_ICONQUESTION, L"rb.make_entry")) return 0;
+        if (!AskMake(text, setBoot)) return 0;
 
         wstring workDir;
         DWORD code = 0;
@@ -439,14 +601,9 @@ namespace wimsmith
                 return Cancelled();
         }
         catch (const HelperError& e) { Tell(L::F(L"rb.failed", wstring(L"-"), e.msg, workDir), MB_ICONERROR); return 1; }
-        if (code != 0)
-        {
-            Tell(L::F(L"rb.failed", (long long)(int)code, StatusText(workDir), workDir), MB_ICONERROR);
-            return (int)code;
-        }
-        if (copySdi && FileExists(sdi) && wantDelete) ScheduleSdiCleanup(sdi);
-        Succeeded(wim, workDir);
-        return 0;
+        if (code != 0) return Failed(code, workDir);
+        if (copySdi && FileExists(sdi) && wantDelete) ScheduleCleanup(sdi);
+        return Succeeded(wim, workDir, wim);
     }
 
     int RunOneTimeBootQuiet(const wstring& file, const BootOptions& o)
@@ -492,9 +649,9 @@ namespace wimsmith
             wstring desc = L"  " + (b == wstring::npos ? wstring() : rest.substr(b + 1));
             (rest.compare(0, 8, L"pending ") == 0 ? pending : leftover).push_back(desc);
         }
-        if (code != 0 && code != 1)
+        if (code != 0 && (cancel || code != 1))   // 1 of /status: none pending
         {
-            say(L::F(L"rb.failed", (long long)(int)code, StatusText(workDir), workDir), true);
+            say(L::F(cancel ? L"cli.cancel_failed" : L"rb.failed", (long long)(int)code, StatusText(workDir), workDir), true);
             show();
             return (int)code;
         }
@@ -502,6 +659,7 @@ namespace wimsmith
         if (cancel)
         {
             ClearPendingBoot();
+            SettleChild(wstring(), false);
             say(pending.empty() && leftover.empty() ? L::T(L"cli.cancel_none") : L::T(L"cli.cancelled"), false);
             for (const wstring& d : pending) say(d, false);
             for (const wstring& d : leftover) say(d, false);

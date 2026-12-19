@@ -1,8 +1,7 @@
 // ============================================================
 //  BootHop - filedlg.cpp
-//  The file and folder dialogs of ui.h (OpenFile, OpenFiles, SaveFile,
-//  PickFolder) as a window of this program: no Explorer and no shell
-//  dialog (IFileDialog), so they also work in a Windows PE without
+//  The file dialog of ui.h (OpenFiles) as a window of this program: no
+//  Explorer and no shell dialog (IFileDialog), so it also works in a Windows PE without
 //  Explorer. The folders are read with FindFirstFileEx:
 //    - drives (letter, label, file system, size; network drives with
 //      their \\server\share), a path field (Enter goes there, also
@@ -10,7 +9,7 @@
 //    - the list: folders first, then the files of the chosen filter;
 //      name / size / date, sorted by a click on the column header;
 //      double click or Enter opens a folder or takes a file;
-//    - a name field, the filter, [New folder] (save / folder), OK / Cancel.
+//    - a name field, the filter, OK / Cancel.
 //  Folders that are hidden and system at once ($Recycle.Bin, System
 //  Volume Information) are not listed. The last folder is remembered
 //  while the program runs.
@@ -37,8 +36,6 @@ namespace ui
 
     namespace
     {
-        enum Mode { ModeOpen, ModeOpenMany, ModeSave, ModeFolder };
-
         struct Entry
         {
             wstring name;
@@ -161,55 +158,13 @@ namespace ui
             return i;
         }
 
-        // ---------- a dialog owned by another one ----------
-
-        HWND ChildDialog(HWND owner, const wstring& title, int w, int h)
-        {
-            HWND d = TopWindow(title, w, h, owner, WS_POPUP | WS_CAPTION | WS_SYSMENU);
-            RECT o, me;
-            GetWindowRect(owner, &o);
-            GetWindowRect(d, &me);
-            SetWindowPos(d, nullptr, o.left + ((o.right - o.left) - (me.right - me.left)) / 2,
-                o.top + ((o.bottom - o.top) - (me.bottom - me.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            OnClose(d, [d] { EndModal(d, 0); return false; });
-            return d;
-        }
-
-        // one line of text; false = cancelled
-        bool Prompt(HWND owner, const wstring& title, const wstring& text, wstring& value)
-        {
-            HWND d = ChildDialog(owner, title, 380, 120);
-            HWND l = Label(d, text);
-            HWND t = Edit(d);
-            SetText(t, value);
-            HWND ok = Button(d, L"OK");
-            HWND cancel = Button(d, L::T(L"bk.btn_cancel"));
-            Move(l, S(14), S(12), S(352), S(20));
-            Move(t, S(14), S(38), S(352), S(24));
-            Move(ok, S(186), S(80), S(86), S(28));
-            Move(cancel, S(280), S(80), S(86), S(28));
-            // the text is read on OK, while the field is still there (RunModal destroys the dialog)
-            wstring typed;
-            auto accept = [d, t, &typed] { typed = Trim(GetText(t)); EndModal(d, 1); };
-            OnClick(ok, accept);
-            OnClick(cancel, [d] { EndModal(d, 2); });
-            OnKeys(d, accept, [d] { EndModal(d, 2); });
-            SetFocus(t);
-            SendMessageW(t, EM_SETSEL, 0, -1);
-            bool r = RunModal(d) == 1;
-            if (r) value = typed;
-            return r && !value.empty();
-        }
-
         // ---------- the dialog ----------
 
         struct FileDialog
         {
-            Mode mode;
             Filters filters;
-            bool overwritePrompt = true;
             HWND dlg = nullptr, cboDrive, txtPath, btnUp, btnRefresh, list, lblName, txtName, cboFilter;
-            HWND btnNew, lblStatus, btnOk, btnCancel;
+            HWND lblStatus, btnOk, btnCancel;
             wstring cur;
             std::vector<Entry> rows;
             std::vector<wstring> drives;       // "C:\" ... in the order of cboDrive
@@ -218,28 +173,15 @@ namespace ui
             wstring autoName;                  // the name field as the list set it
             std::vector<wstring> result;
 
-            FileDialog(Mode m, const Filters& f) : mode(m), filters(f)
+            explicit FileDialog(const Filters& f) : filters(f)
             {
-                if (filters.empty() && mode != ModeFolder) filters.push_back({ L::T(L"fd.all_files"), L"*.*" });
+                if (filters.empty()) filters.push_back({ L::T(L"fd.all_files"), L"*.*" });
             }
 
             wstring Patterns() const
             {
-                int i = mode == ModeFolder ? -1 : ComboIndex(cboFilter);
-                return i >= 0 && i < (int)filters.size() ? filters[i].second : L"*";
-            }
-
-            // ".wim" of the chosen filter (else of the first), "" for "*"
-            wstring DefaultExt() const
-            {
                 int i = ComboIndex(cboFilter);
-                for (int k : { i, 0 })
-                {
-                    if (k < 0 || k >= (int)filters.size()) continue;
-                    wstring p = Trim(Split(filters[k].second, L';')[0]);
-                    if (p.size() > 2 && p.compare(0, 2, L"*.") == 0 && p.find_first_of(L"*?", 2) == wstring::npos) return p.substr(1);
-                }
-                return wstring();
+                return i >= 0 && i < (int)filters.size() ? filters[i].second : L"*";
             }
 
             void Create(const wstring& title)
@@ -250,21 +192,18 @@ namespace ui
                 btnUp = Button(dlg, L::T(L"fd.up"));
                 btnRefresh = Button(dlg, L::T(L"adk.btn_refresh"));
                 list = List(dlg, { { L::T(L"br.col_name"), 380 }, { L::T(L"br.col_size"), -100 }, { L::T(L"br.col_modified"), 150 } },
-                    LVS_OWNERDATA | (mode == ModeOpenMany ? 0 : LVS_SINGLESEL));
+                    LVS_OWNERDATA);
                 HIMAGELIST icons = SystemIcons();
                 if (icons) ListView_SetImageList(list, icons, LVSIL_SMALL);
-                lblName = Label(dlg, L::T(mode == ModeFolder ? L"fd.folder" : L"fd.name"), FontBold, color::Dim, SS_LEFT | SS_CENTERIMAGE);
+                lblName = Label(dlg, L::T(L"fd.name"), FontBold, color::Dim, SS_LEFT | SS_CENTERIMAGE);
                 txtName = Edit(dlg);
                 cboFilter = Combo(dlg);
                 for (const auto& f : filters) ComboAdd(cboFilter, f.first);
                 if (!filters.empty()) SendMessageW(cboFilter, CB_SETCURSEL, 0, 0);
-                btnNew = Button(dlg, L::T(L"fd.new_folder"));
                 lblStatus = Label(dlg, L"", FontUI, color::Dim, SS_LEFT | SS_ENDELLIPSIS | SS_CENTERIMAGE);
-                btnOk = Button(dlg, L::T(mode == ModeSave ? L"fd.ok_save" : mode == ModeFolder ? L"fd.ok_folder" : L"fd.ok_open"));
+                btnOk = Button(dlg, L::T(L"fd.ok_open"));
                 Primary(btnOk, false);
                 btnCancel = Button(dlg, L::T(L"bk.btn_cancel"));
-                Show(cboFilter, mode != ModeFolder);
-                Show(btnNew, mode == ModeSave || mode == ModeFolder);
 
                 // laid out for the size of the window: 760 x 500, smaller on a small screen
                 SetLayout(dlg, [this](int w, int h) { Layout(w, h); });
@@ -286,13 +225,12 @@ namespace ui
                 Move(list, S(14), S(46), std::max(0, w - S(28)), std::max(S(40), h - S(96) - S(46)));
                 int y1 = h - S(84), y2 = h - S(44);
                 Move(lblName, S(14), y1, S(80), S(23));
-                int fw = mode == ModeFolder ? 0 : std::min(S(192), std::max(S(100), (w - S(28)) / 4));
-                Move(txtName, S(96), y1, std::max(0, r - (fw ? fw + S(8) : 0) - S(96)), S(23));
-                if (fw) Move(cboFilter, r - fw, y1, fw, S(23));
-                Move(btnNew, S(14), y2, S(110), S(28));
+                int fw = std::min(S(192), std::max(S(100), (w - S(28)) / 4));
+                Move(txtName, S(96), y1, std::max(0, r - fw - S(8) - S(96)), S(23));
+                Move(cboFilter, r - fw, y1, fw, S(23));
                 Move(btnCancel, r - S(90), y2, S(90), S(28));
                 Move(btnOk, r - S(90) - S(6) - S(90), y2, S(90), S(28));
-                int sx = S(mode == ModeSave || mode == ModeFolder ? 134 : 14);
+                int sx = S(14);
                 Move(lblStatus, sx, y2 + S(2), std::max(0, r - S(186) - S(8) - sx), S(24));
             }
 
@@ -382,7 +320,7 @@ namespace ui
                         Entry e;
                         e.name = n;
                         e.dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                        if (!e.dir && (mode == ModeFolder || !MatchAny(n, patterns))) continue;
+                        if (!e.dir && !MatchAny(n, patterns)) continue;
                         e.size = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                         e.modified = fd.ftLastWriteTime;
                         found.push_back(e);
@@ -399,7 +337,6 @@ namespace ui
                 long long dirs = 0;
                 for (const Entry& e : rows) if (e.dir) dirs++;
                 SetStatus(L::F(L"br.folder_count", dirs, (long long)rows.size() - dirs), false);
-                if (mode == ModeFolder) { SetText(txtName, cur); autoName = cur; }
                 if (!select.empty())
                     for (size_t i = 0; i < rows.size(); i++)
                         if (wimsmith::EqualsI(rows[i].name, select))
@@ -459,12 +396,6 @@ namespace ui
             void SelectionChanged()
             {
                 std::vector<int> s = Selected();
-                if (mode == ModeFolder)
-                {
-                    autoName = s.size() == 1 && rows[s[0]].dir ? Combine(cur, rows[s[0]].name) : cur;
-                    SetText(txtName, autoName);
-                    return;
-                }
                 std::vector<wstring> files;
                 for (int i : s) if (!rows[i].dir) files.push_back(rows[i].name);
                 if (files.empty()) return;
@@ -485,20 +416,6 @@ namespace ui
                 if (!s.empty()) Accept();
             }
 
-            void NewFolder()
-            {
-                wstring name = L::T(L"fd.new_folder_name");
-                if (!Prompt(dlg, L::T(L"fd.new_folder"), L::T(L"fd.new_folder_prompt"), name)) return;
-                wstring p = Combine(cur, name);
-                if (!CreateDirectoryW(p.c_str(), nullptr))
-                {
-                    Info(L::F(L"fd.new_folder_failed", p, ErrorMessage(GetLastError())), MB_ICONWARNING);
-                    return;
-                }
-                Load(cur, name);
-                SetFocus(list);
-            }
-
             // ---- OK ----
 
             void Done(const std::vector<wstring>& r)
@@ -510,15 +427,8 @@ namespace ui
             void Accept()
             {
                 wstring t = Trim(GetText(txtName));
-                if (mode == ModeFolder)
-                {
-                    wstring p = t.empty() ? cur : Resolve(t);
-                    if (!p.empty() && DirExists(p)) Done({ p });
-                    else Info(L::F(L"fd.no_folder", t), MB_ICONWARNING);
-                    return;
-                }
                 // several files chosen in the list
-                if (mode == ModeOpenMany && !t.empty() && t == autoName)
+                if (!t.empty() && t == autoName)
                 {
                     std::vector<wstring> files;
                     for (int i : Selected()) if (!rows[i].dir) files.push_back(Combine(cur, rows[i].name));
@@ -528,17 +438,8 @@ namespace ui
                 wstring p = Resolve(t);
                 if (p.empty()) { Info(L::F(L"fd.not_found", t), MB_ICONWARNING); return; }
                 if (DirExists(p)) { Load(p); SetText(txtName, L""); return; }
-                if (mode != ModeSave)
-                {
-                    if (FileExists(p)) Done({ p });
-                    else Info(L::F(L"fd.not_found", p), MB_ICONWARNING);
-                    return;
-                }
-                if (FileExt(p).empty()) p += DefaultExt();
-                wstring dir = wimsmith::DirName(p);
-                if (!DirExists(dir)) { Info(L::F(L"fd.no_folder", dir), MB_ICONWARNING); return; }
-                if (FileExists(p) && overwritePrompt && !YesNo(L::F(L"fd.overwrite", p), MB_ICONWARNING)) return;
-                Done({ p });
+                if (FileExists(p)) Done({ p });
+                else Info(L::F(L"fd.not_found", p), MB_ICONWARNING);
             }
 
             // Enter: in the path field it goes there, on the list it opens the row
@@ -550,7 +451,6 @@ namespace ui
                 if (f == btnCancel) { EndModal(dlg, 0); return; }
                 if (f == btnUp) { Up(); return; }
                 if (f == btnRefresh) { Load(cur); return; }
-                if (f == btnNew) { NewFolder(); return; }
                 Accept();
             }
 
@@ -564,7 +464,6 @@ namespace ui
                 OnChange(cboFilter, [this] { Load(cur); });
                 OnClick(btnUp, [this] { Up(); });
                 OnClick(btnRefresh, [this] { Load(cur); });
-                OnClick(btnNew, [this] { NewFolder(); });
                 OnClick(btnOk, [this] { Accept(); });
                 OnClick(btnCancel, [this] { EndModal(dlg, 0); });
                 OnChange(list, [this] { SelectionChanged(); });
@@ -653,25 +552,15 @@ namespace ui
 
             bool Run()
             {
-                SetFocus(mode == ModeFolder ? list : txtName);
+                SetFocus(txtName);
                 return RunModal(dlg) == 1 && !result.empty();
             }
         };
     }
 
-    bool OpenFile(const Filters& filters, const wstring& initialDir, wstring& file)
-    {
-        FileDialog d(ModeOpen, filters);
-        d.Create(L::T(L"fd.title_open"));
-        d.Start(initialDir);
-        if (!d.Run()) return false;
-        file = d.result[0];
-        return true;
-    }
-
     bool OpenFiles(const Filters& filters, const wstring& initialDir, std::vector<wstring>& files)
     {
-        FileDialog d(ModeOpenMany, filters);
+        FileDialog d(filters);
         d.Create(L::T(L"fd.title_open_many"));
         d.Start(initialDir);
         files.clear();
@@ -680,30 +569,4 @@ namespace ui
         return true;
     }
 
-    bool SaveFile(const Filters& filters, const wstring& initialDir, const wstring& fileName, bool overwritePrompt, wstring& file)
-    {
-        FileDialog d(ModeSave, filters);
-        d.overwritePrompt = overwritePrompt;
-        d.Create(L::T(L"fd.title_save"));
-        d.Start(initialDir);
-        SetText(d.txtName, fileName);
-        if (!d.Run()) return false;
-        file = d.result[0];
-        return true;
-    }
-
-    bool PickFolder(const wstring& title, const wstring& initialDir, wstring& folder)
-    {
-        FileDialog d(ModeFolder, Filters());
-        d.Create(title.empty() ? L::T(L"fd.title_folder") : title);
-        d.Start(initialDir);
-        if (!d.Run()) return false;
-        folder = d.result[0];
-        return true;
-    }
-
-    bool InputText(const wstring& title, const wstring& prompt, wstring& value)
-    {
-        return Prompt(Main, title, prompt, value);
-    }
 }

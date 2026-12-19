@@ -3,7 +3,6 @@
 //  Text, paths, files, drives and processes (see common.h).
 // ============================================================
 #include "common.h"
-#include <winnetwk.h>
 #include <thread>
 
 namespace wimsmith
@@ -70,16 +69,6 @@ namespace wimsmith
         if (a.size() != b.size()) return false;
         if (a.empty()) return true;
         return CompareStringOrdinal(a.data(), (int)a.size(), b.data(), (int)b.size(), TRUE) == CSTR_EQUAL;
-    }
-
-    bool StartsWithI(const wstring& s, const wstring& prefix)
-    {
-        return s.size() >= prefix.size() && EqualsI(s.substr(0, prefix.size()), prefix);
-    }
-
-    bool EndsWithI(const wstring& s, const wstring& suffix)
-    {
-        return s.size() >= suffix.size() && EqualsI(s.substr(s.size() - suffix.size()), suffix);
     }
 
     std::vector<wstring> SplitLines(const wstring& text)
@@ -180,13 +169,6 @@ namespace wimsmith
         return wstring();
     }
 
-    wstring WithSlash(const wstring& p)
-    {
-        size_t b = p.size();
-        while (b > 0 && p[b - 1] == L'\\') b--;
-        return p.substr(0, b) + L"\\";
-    }
-
     wstring Combine(const wstring& a, const wstring& b)
     {
         if (a.empty()) return b;
@@ -242,16 +224,6 @@ namespace wimsmith
         wchar_t b[MAX_PATH + 1];
         UINT n = GetSystemDirectoryW(b, MAX_PATH + 1);
         return n > 0 && n <= MAX_PATH ? wstring(b, n) : wstring();
-    }
-
-    wstring Env(const wchar_t* name)
-    {
-        DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
-        if (n == 0) return wstring();
-        wstring r((size_t)n, L'\0');
-        n = GetEnvironmentVariableW(name, &r[0], n);
-        r.resize(n);
-        return r;
     }
 
     // ---------- files ----------
@@ -313,20 +285,6 @@ namespace wimsmith
             throw HelperError{ L"Create folder " + full + L": " + ErrorMessage(GetLastError()) };
     }
 
-    void DeleteFileOrThrow(const wstring& p)
-    {
-        if (DeleteFileW(p.c_str())) return;
-        DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return;
-        throw HelperError{ L"Delete " + p + L": " + ErrorMessage(e) };
-    }
-
-    void MoveFileOrThrow(const wstring& from, const wstring& to)
-    {
-        if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED))
-            throw HelperError{ L"Move " + from + L" -> " + to + L": " + ErrorMessage(GetLastError()) };
-    }
-
     bool ReadBytes(const wstring& p, std::string& data)
     {
         HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -375,14 +333,6 @@ namespace wimsmith
         return ok;
     }
 
-    bool NeedsAdminToWrite(const wstring& file)
-    {
-        HANDLE h = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); return false; }
-        return GetLastError() == ERROR_ACCESS_DENIED && !(GetFileAttributesW(file.c_str()) & FILE_ATTRIBUTE_READONLY);
-    }
-
     bool WriteBytes(const wstring& p, const std::string& data)
     {
         return WriteHandle(CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
@@ -426,50 +376,12 @@ namespace wimsmith
         return GetDriveTypeW(r);
     }
 
-    bool DriveExists(wchar_t letter)
-    {
-        wchar_t l = UpperChar(letter);
-        if (l < L'A' || l > L'Z') return false;
-        return (GetLogicalDrives() & (1u << (l - L'A'))) != 0;
-    }
-
     wstring DriveFileSystem(wchar_t letter)
     {
         wchar_t r[] = { UpperChar(letter), L':', L'\\', 0 };
         wchar_t fs[MAX_PATH + 1] = { 0 };
         if (!GetVolumeInformationW(r, nullptr, 0, nullptr, nullptr, nullptr, fs, MAX_PATH + 1)) return wstring();
         return fs;
-    }
-
-    wstring SessionFreePath(const wstring& p)
-    {
-        if (p.size() < 2 || p[1] != L':' || !IsCharAlphaW(p[0])) return p;
-        wstring drive = p.substr(0, 2), rest = p.substr(2);
-        if (GetDriveTypeW((drive + L"\\").c_str()) == DRIVE_REMOTE)
-        {
-            wchar_t unc[1024] = {};
-            DWORD n = 1024;
-            if (WNetGetConnectionW(drive.c_str(), unc, &n) == NO_ERROR && unc[0])
-            {
-                wstring u = unc;
-                while (u.size() > 2 && u.back() == L'\\') u.pop_back();
-                return u + (rest.empty() ? wstring(L"\\") : rest);
-            }
-            return p;
-        }
-        // SUBST: "\??\C:\folder"
-        wchar_t dev[1024] = {};
-        if (QueryDosDeviceW(drive.c_str(), dev, 1024))
-        {
-            wstring d = dev;
-            if (d.size() >= 6 && d.compare(0, 4, L"\\??\\") == 0 && d[5] == L':' && !EqualsI(d.substr(4, 2), drive))
-            {
-                d = d.substr(4);
-                while (!d.empty() && d.back() == L'\\') d.pop_back();
-                return SessionFreePath(d + (rest.empty() ? wstring(L"\\") : rest));
-            }
-        }
-        return p;
     }
 
     long long DriveFreeBytes(const wstring& root)

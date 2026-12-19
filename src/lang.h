@@ -21,8 +21,6 @@ namespace L
 
     void Init(const wstring& exeDir);
     void Load(const wstring& code);
-    // code -> display name ([meta] name) of every language
-    std::vector<std::pair<wstring, wstring>> Available();
 
     // an argument of F(): text or a number
     struct Arg

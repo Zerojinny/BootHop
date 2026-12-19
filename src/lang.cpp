@@ -3,7 +3,6 @@
 //  The language files (see lang.h).
 // ============================================================
 #include "lang.h"
-#include <algorithm>
 #include <map>
 
 namespace L
@@ -108,37 +107,6 @@ namespace L
         }
         wstring font = Get(merged, L"meta", L"font");
         FontFamily = font.empty() ? L"Segoe UI" : font;
-    }
-
-    static BOOL CALLBACK AddName(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR lp)
-    {
-        if (!IS_INTRESOURCE(name)) ((std::vector<wstring>*)lp)->push_back(Lower(name));
-        return TRUE;
-    }
-
-    std::vector<std::pair<wstring, wstring>> Available()
-    {
-        std::vector<wstring> codes;
-        EnumResourceNamesW(nullptr, L"LANG", AddName, (LONG_PTR)&codes);
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(Combine(langDir, L"*.ini").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE)
-        {
-            do codes.push_back(Lower(FileStem(fd.cFileName)));
-            while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-        std::sort(codes.begin(), codes.end());
-        codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
-        std::vector<std::pair<wstring, wstring>> list;
-        for (const wstring& c : codes)
-        {
-            Data d;
-            wstring name;
-            if (ReadLanguage(c, d)) name = Get(d, L"meta", L"name");
-            list.push_back(std::make_pair(c, name.empty() ? c : name));
-        }
-        return list;
     }
 
     wstring T(const wstring& key)

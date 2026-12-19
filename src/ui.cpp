@@ -22,11 +22,8 @@ namespace ui
 
     static const wchar_t* const PanelClass = L"BootHopPanel";
     static const wchar_t* const TopClass = L"BootHopWindow";
-    static const wchar_t* const MenuClass = L"BootHopMenuOwner";
     static const wchar_t* const CheckClass = L"BootHopCheck";
-    static const wchar_t* const TabsClass = L"BootHopTabs";
     static const wchar_t* const ProgressClass = L"BootHopProgress";
-    static const UINT WM_APP_POST = WM_APP + 1;
 
     // ---------- state of the windows ----------
 
@@ -38,18 +35,13 @@ namespace ui
     static std::map<HWND, Handlers> handlers;
     static std::map<HWND, COLORREF> foreColors, backColors;
     static std::map<HWND, std::function<void(int, int)>> layouts;
-    static std::map<HWND, std::function<void(HDC, const RECT&)>> painters;
     static std::map<HWND, SIZE> minSizes;
-    struct ScrollState { HWND inner = nullptr; int minW = 0, minH = 0, x = 0, y = 0; bool busy = false; };
-    static std::map<HWND, ScrollState> scrollers;          // scrolling host -> its inner panel
     static std::map<HWND, std::function<bool()>> closers;
     static std::map<HWND, Fn> destroyers;
     static std::map<std::pair<HWND, UINT_PTR>, Fn> timers;
     static std::map<HWND, int> buttonKinds;   // 1 = accent, 2 = danger
-    static std::map<HWND, HWND> upDowns;      // number edit -> its arrows
     static std::map<COLORREF, HBRUSH> brushes;
     static HWND hovered;
-    static std::map<HWND, std::vector<bool>> boldRows;      // list -> rows in bold
     static std::map<HWND, Fn> listDouble;
     static std::map<HWND, std::function<bool(NMHDR*, LRESULT&)>> listExtra;
     static std::map<HWND, std::pair<Fn, Fn>> keyHandlers;   // Enter / Esc of a window
@@ -167,16 +159,13 @@ namespace ui
 
     void OnClick(HWND h, Fn f) { handlers[h].click.push_back(f); }
     void OnChange(HWND h, Fn f) { handlers[h].change.push_back(f); }
-    void OnNotify(HWND h, std::function<LRESULT(NMHDR*)> f) { handlers[h].notify = f; }
-    void FireChange(HWND h) { Fire(h, false); }
-
     // the callbacks of a window and its children (before it is destroyed:
     // a later window may get the same handle)
     static void Forget(HWND h)
     {
-        handlers.erase(h); foreColors.erase(h); backColors.erase(h); layouts.erase(h); painters.erase(h);
-        minSizes.erase(h); closers.erase(h); destroyers.erase(h); buttonKinds.erase(h); upDowns.erase(h);
-        boldRows.erase(h); listDouble.erase(h); listExtra.erase(h); keyHandlers.erase(h); scrollers.erase(h);
+        handlers.erase(h); foreColors.erase(h); backColors.erase(h); layouts.erase(h);
+        minSizes.erase(h); closers.erase(h); destroyers.erase(h); buttonKinds.erase(h);
+        listDouble.erase(h); listExtra.erase(h); keyHandlers.erase(h);
         for (auto it = timers.begin(); it != timers.end();) it = it->first.first == h ? timers.erase(it) : std::next(it);
         if (hovered == h) hovered = nullptr;
         AccClear(h);
@@ -186,14 +175,6 @@ namespace ui
     {
         EnumChildWindows(top, [](HWND c, LPARAM) -> BOOL { Forget(c); return TRUE; }, 0);
         Forget(top);
-    }
-
-    void Reset()
-    {
-        handlers.clear(); foreColors.clear(); backColors.clear(); layouts.clear(); painters.clear();
-        minSizes.clear(); closers.clear(); destroyers.clear(); timers.clear(); buttonKinds.clear();
-        upDowns.clear(); boldRows.clear(); listDouble.clear(); listExtra.clear(); keyHandlers.clear(); modalResults.clear(); hovered = nullptr;
-        scrollers.clear();
     }
 
     COLORREF BackOf(HWND h)
@@ -314,39 +295,6 @@ namespace ui
         return DefSubclassProc(h, m, wp, lp);
     }
 
-    // a combo box in which text can be typed: its edit part reports its colors
-    // to the combo box. Disabled, Windows would draw it white with the text
-    // still selected; here: the dark field, the text dim, nothing selected.
-    static LRESULT CALLBACK EditComboSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
-    {
-        switch (m)
-        {
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORSTATIC:
-        {
-            HDC dc = (HDC)wp;
-            SetTextColor(dc, m == WM_CTLCOLOREDIT && IsWindowEnabled(h) ? color::Text : color::Dim);
-            SetBkColor(dc, color::Panel);
-            return (LRESULT)Brush(color::Panel);
-        }
-        case WM_ENABLE:
-        case WM_SETTEXT:
-        {
-            LRESULT r = DefSubclassProc(h, m, wp, lp);
-            if (!IsWindowEnabled(h)) SendMessageW(h, CB_SETEDITSEL, 0, MAKELPARAM(0xFFFF, 0));
-            return r;
-        }
-        }
-        return DefSubclassProc(h, m, wp, lp);
-    }
-
-    // links and clickable labels: the hand cursor
-    static LRESULT CALLBACK LinkSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
-    {
-        if (m == WM_SETCURSOR) { SetCursor(LoadCursor(nullptr, IDC_HAND)); return TRUE; }
-        return DefSubclassProc(h, m, wp, lp);
-    }
-
     // ---------- routing of the container windows ----------
 
     static bool Route(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& r)
@@ -370,10 +318,7 @@ namespace ui
             int code = HIWORD(wp);
             if (code == BN_CLICKED || code == BN_DOUBLECLICKED || code == STN_CLICKED) Fire(c, true);
             else if (code == EN_CHANGE || code == CBN_SELCHANGE || code == CBN_EDITCHANGE)
-            {
-                // a number edit reports for itself; a combo's edit for the combo
                 Fire(c, false);
-            }
             r = 0;
             return true;
         }
@@ -435,86 +380,6 @@ namespace ui
         return false;
     }
 
-    // ---------- scrolling host ----------
-
-    // the bars, the range and the inner panel for the host's size; a bar
-    // shown or hidden changes the size (WM_SIZE again: busy keeps it out)
-    static void UpdateScroll(HWND v)
-    {
-        auto it = scrollers.find(v);
-        if (it == scrollers.end() || it->second.busy) return;
-        ScrollState& s = it->second;
-        s.busy = true;
-        RECT wr;
-        GetWindowRect(v, &wr);
-        int W = wr.right - wr.left, H = wr.bottom - wr.top;
-        int minW = S(s.minW), minH = S(s.minH);
-        int sbw = GetSystemMetrics(SM_CXVSCROLL), sbh = GetSystemMetrics(SM_CYHSCROLL);
-        bool needH = W < minW, needV = H < minH;
-        if (needH && !needV && H - sbh < minH) needV = true;
-        if (needV && !needH && W - sbw < minW) needH = true;
-        ShowScrollBar(v, SB_HORZ, needH);
-        ShowScrollBar(v, SB_VERT, needV);
-        int cw = std::max(0, W - (needV ? sbw : 0)), ch = std::max(0, H - (needH ? sbh : 0));
-        int iw = std::max(cw, minW), ih = std::max(ch, minH);
-        s.x = std::max(0, std::min(s.x, iw - cw));
-        s.y = std::max(0, std::min(s.y, ih - ch));
-        if (needH) { SCROLLINFO si = { sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS, 0, iw - 1, (UINT)cw, s.x }; SetScrollInfo(v, SB_HORZ, &si, TRUE); }
-        if (needV) { SCROLLINFO si = { sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS, 0, ih - 1, (UINT)ch, s.y }; SetScrollInfo(v, SB_VERT, &si, TRUE); }
-        if (!needH) s.x = 0;
-        if (!needV) s.y = 0;
-        SetWindowPos(s.inner, nullptr, -s.x, -s.y, iw, ih, SWP_NOZORDER | SWP_NOACTIVATE);
-        s.busy = false;
-    }
-
-    static void OnScroll(HWND v, bool vertical, int code)
-    {
-        ScrollState& s = scrollers[v];
-        SCROLLINFO si = { sizeof si, SIF_ALL };
-        GetScrollInfo(v, vertical ? SB_VERT : SB_HORZ, &si);
-        int pos = vertical ? s.y : s.x;
-        switch (code)
-        {
-        case SB_LINEUP: pos -= S(24); break;
-        case SB_LINEDOWN: pos += S(24); break;
-        case SB_PAGEUP: pos -= (int)si.nPage; break;
-        case SB_PAGEDOWN: pos += (int)si.nPage; break;
-        case SB_THUMBTRACK: case SB_THUMBPOSITION: pos = si.nTrackPos; break;
-        case SB_TOP: pos = 0; break;
-        case SB_BOTTOM: pos = si.nMax; break;
-        default: return;
-        }
-        (vertical ? s.y : s.x) = pos;
-        UpdateScroll(v);
-    }
-
-    void ScrollIntoView(HWND c)
-    {
-        for (HWND p = c ? GetParent(c) : nullptr; p; p = GetParent(p))
-        {
-            auto it = scrollers.find(p);
-            if (it == scrollers.end()) continue;
-            RECT r, cr;
-            GetWindowRect(c, &r);
-            MapWindowPoints(nullptr, p, (POINT*)&r, 2);
-            GetClientRect(p, &cr);
-            ScrollState& s = it->second;
-            int m = S(8), x = s.x, y = s.y;
-            if (r.bottom + m > cr.bottom) s.y += r.bottom + m - cr.bottom;
-            if (r.top - m < s.y - y) s.y += r.top - m;
-            if (r.right + m > cr.right) s.x += r.right + m - cr.right;
-            if (r.left - m < s.x - x) s.x += r.left - m;
-            if (s.x != x || s.y != y) UpdateScroll(p);
-            return;
-        }
-    }
-
-    void SetScrollMin(HWND inner, int minW, int minH)
-    {
-        for (auto& kv : scrollers)
-            if (kv.second.inner == inner) { kv.second.minW = minW; kv.second.minH = minH; UpdateScroll(kv.first); }
-    }
-
     static LRESULT CALLBACK WindowProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     {
         LRESULT r = 0;
@@ -534,38 +399,10 @@ namespace ui
         case WM_PAINT:
         {
             PAINTSTRUCT ps;
-            HDC dc = BeginPaint(h, &ps);
-            auto it = painters.find(h);
-            if (it != painters.end())
-            {
-                RECT rc;
-                GetClientRect(h, &rc);
-                auto f = it->second;
-                f(dc, rc);
-            }
+            BeginPaint(h, &ps);
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_VSCROLL:
-        case WM_HSCROLL:
-            // the scroll bars of a scrolling host (lp: not a scroll bar control)
-            if (!lp && scrollers.count(h)) { OnScroll(h, m == WM_VSCROLL, LOWORD(wp)); return 0; }
-            break;
-        case WM_MOUSEWHEEL:
-            if (scrollers.count(h))
-            {
-                ScrollState& s = scrollers[h];
-                int step = GET_WHEEL_DELTA_WPARAM(wp) * S(48) / WHEEL_DELTA;
-                bool vert = (GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL) != 0;
-                bool horz = (GetWindowLongPtrW(h, GWL_STYLE) & WS_HSCROLL) != 0;
-                // the wheel scrolls up / down; with Shift (or without a vertical bar) left / right
-                if (vert && !(GET_KEYSTATE_WPARAM(wp) & MK_SHIFT)) s.y -= step;
-                else if (horz) s.x -= step;
-                else break;
-                UpdateScroll(h);
-                return 0;
-            }
-            break;
         case WM_GETMINMAXINFO:
         {
             auto it = minSizes.find(h);
@@ -614,28 +451,19 @@ namespace ui
             }
             return 0;
         }
-        case WM_APP_POST:
-        {
-            Fn* f = (Fn*)lp;
-            if (f) { (*f)(); delete f; }
-            return 0;
-        }
         }
         return DefWindowProcW(h, m, wp, lp);
     }
 
-    // ---------- check boxes and radio buttons ----------
+    // ---------- check boxes ----------
 
     struct CheckState
     {
-        bool checked = false, radio = false, down = false;
-        int group = 0;
+        bool checked = false, down = false;
         HFONT font = nullptr;
     };
 
     static CheckState* StateOf(HWND h) { return (CheckState*)GetWindowLongPtrW(h, GWLP_USERDATA); }
-
-    static void SetCheckedCore(HWND h, bool on, bool fire);
 
     // role and state for screen readers: a plain window has neither (it reads
     // as "client"); set again at each change of check, focus or enabled
@@ -647,7 +475,7 @@ namespace ui
         if (s->checked) st |= STATE_SYSTEM_CHECKED;
         if (!IsWindowEnabled(h)) st |= STATE_SYSTEM_UNAVAILABLE;
         if (GetFocus() == h) st |= STATE_SYSTEM_FOCUSED;
-        AccNumber(h, PROPID_ACC_ROLE, s->radio ? ROLE_SYSTEM_RADIOBUTTON : ROLE_SYSTEM_CHECKBUTTON);
+        AccNumber(h, PROPID_ACC_ROLE, ROLE_SYSTEM_CHECKBUTTON);
         AccNumber(h, PROPID_ACC_STATE, st);
         if (tell) NotifyWinEvent(EVENT_OBJECT_STATECHANGE, h, OBJID_CLIENT, CHILDID_SELF);
     }
@@ -656,7 +484,7 @@ namespace ui
     {
         CheckState* s = StateOf(h);
         if (!s || !IsWindowEnabled(h)) return;
-        SetCheckedCore(h, s->radio ? true : !s->checked, true);
+        SetChecked(h, !s->checked);
         Fire(h, true);
     }
 
@@ -674,35 +502,16 @@ namespace ui
         RECT b = { 0, y, box, y + box };
         // an unchecked box in Dim (7.18:1 dark, 5.52:1 light on Back; Border was 1.54 / 1.70)
         COLORREF edge = !en ? color::Line : (s->checked ? color::Accent : hover ? color::Text : color::Dim);
-        if (s->radio)
+        FillRect(dc, &b, Brush(s->checked ? (en ? color::Accent : color::Dim) : color::Panel));
+        FrameRect(dc, &b, Brush(edge));
+        if (s->checked)
         {
-            HPEN pen = CreatePen(PS_SOLID, 1, edge);
-            HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, Brush(color::Panel));
-            Ellipse(dc, b.left, b.top, b.right, b.bottom);
-            if (s->checked)
-            {
-                SelectObject(dc, Brush(en ? color::Accent : color::Dim));
-                SelectObject(dc, GetStockObject(NULL_PEN));
-                int i = S(4);
-                Ellipse(dc, b.left + i, b.top + i, b.right - i + 1, b.bottom - i + 1);
-            }
+            HPEN pen = CreatePen(PS_SOLID, std::max(2, S(2)), color::AccentText);
+            HGDIOBJ op = SelectObject(dc, pen);
+            POINT p[3] = { { b.left + S(3), b.top + box / 2 }, { b.left + S(6), b.bottom - S(4) }, { b.right - S(3), b.top + S(4) } };
+            Polyline(dc, p, 3);
             SelectObject(dc, op);
-            SelectObject(dc, ob);
             DeleteObject(pen);
-        }
-        else
-        {
-            FillRect(dc, &b, Brush(s->checked ? (en ? color::Accent : color::Dim) : color::Panel));
-            FrameRect(dc, &b, Brush(edge));
-            if (s->checked)
-            {
-                HPEN pen = CreatePen(PS_SOLID, std::max(2, S(2)), color::AccentText);
-                HGDIOBJ op = SelectObject(dc, pen);
-                POINT p[3] = { { b.left + S(3), b.top + box / 2 }, { b.left + S(6), b.bottom - S(4) }, { b.right - S(3), b.top + S(4) } };
-                Polyline(dc, p, 3);
-                SelectObject(dc, op);
-                DeleteObject(pen);
-            }
         }
         wchar_t text[512] = { 0 };
         GetWindowTextW(h, text, 512);
@@ -747,7 +556,7 @@ namespace ui
         case WM_GETFONT:
             return (LRESULT)(s ? s->font : nullptr);
         case WM_GETDLGCODE:
-            return DLGC_BUTTON | (s && s->radio ? DLGC_RADIOBUTTON : 0);
+            return DLGC_BUTTON;
         case WM_KEYUP:
             if (wp == VK_SPACE) UserToggle(h);
             return 0;
@@ -797,25 +606,14 @@ namespace ui
         return DefWindowProcW(h, m, wp, lp);
     }
 
-    static BOOL CALLBACK UncheckSibling(HWND w, LPARAM lp)
-    {
-        HWND self = (HWND)lp;
-        if (w == self || GetParent(w) != GetParent(self) || ClassOf(w) != CheckClass) return TRUE;
-        CheckState* a = StateOf(self);
-        CheckState* b = StateOf(w);
-        if (b && b->radio && b->group == a->group && b->checked) SetCheckedCore(w, false, true);
-        return TRUE;
-    }
-
-    static void SetCheckedCore(HWND h, bool on, bool fire)
+    void SetChecked(HWND h, bool on)
     {
         CheckState* s = StateOf(h);
         if (!s || s->checked == on) return;
         s->checked = on;
         InvalidateRect(h, nullptr, FALSE);
         AccCheckState(h, true);
-        if (s->radio && on) EnumChildWindows(GetParent(h), UncheckSibling, (LPARAM)h);
-        if (fire) Fire(h, false);
+        Fire(h, false);
     }
 
     bool Checked(HWND h)
@@ -824,148 +622,11 @@ namespace ui
         return s && s->checked;
     }
 
-    void SetChecked(HWND h, bool on) { SetCheckedCore(h, on, true); }
-
-    // ---------- tab strip ----------
-
-    struct TabsState
-    {
-        std::vector<wstring> names;
-        int sel = -1, hover = -1;
-    };
-
-    static TabsState* TabsOf(HWND h) { return (TabsState*)GetWindowLongPtrW(h, GWLP_USERDATA); }
-
-    int TabHeight(HWND) { return TextHeight(FontBold) + 2 * S(9); }
-
-    static std::vector<RECT> TabRects(HWND h)
-    {
-        std::vector<RECT> r;
-        TabsState* s = TabsOf(h);
-        int x = S(2), head = TabHeight(h);
-        // a short strip (a small screen): less room around the names, then
-        // all of them narrower (drawn with "...")
-        RECT cr;
-        GetClientRect(h, &cr);
-        int avail = std::max(0L, cr.right - S(4)), n = (int)s->names.size(), text = 0;
-        std::vector<int> tw;
-        for (const wstring& name : s->names) { tw.push_back(TextWidth(FontBold, name)); text += tw.back(); }
-        int pad = S(14);
-        if (n > 0 && text + 2 * pad * n > avail) pad = std::max(S(4), (avail - text) / (2 * n));
-        double k = n > 0 && text + 2 * pad * n > avail ? std::max(0.0, (double)(avail - 2 * pad * n)) / text : 1.0;
-        for (int i = 0; i < n; i++)
-        {
-            int w = (int)(tw[i] * k) + 2 * pad;
-            r.push_back(RECT{ x, 0, x + w, head });
-            x += w;
-        }
-        return r;
-    }
-
-    static LRESULT CALLBACK TabsProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-    {
-        TabsState* s = TabsOf(h);
-        switch (m)
-        {
-        case WM_NCCREATE:
-            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)new TabsState());
-            break;
-        case WM_NCDESTROY:
-            delete s;
-            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-            break;
-        case WM_LBUTTONDOWN:
-        {
-            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            std::vector<RECT> r = TabRects(h);
-            for (size_t i = 0; i < r.size(); i++)
-                if (PtInRect(&r[i], p)) TabSelect(h, (int)i);
-            return 0;
-        }
-        case WM_MOUSEMOVE:
-        {
-            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            std::vector<RECT> r = TabRects(h);
-            int over = -1;
-            for (size_t i = 0; i < r.size(); i++) if (PtInRect(&r[i], p)) over = (int)i;
-            if (over != s->hover)
-            {
-                s->hover = over;
-                TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
-                TrackMouseEvent(&t);
-                InvalidateRect(h, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_MOUSELEAVE:
-            s->hover = -1;
-            InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT:
-        {
-            PAINTSTRUCT ps;
-            HDC target = BeginPaint(h, &ps);
-            RECT rc;
-            GetClientRect(h, &rc);
-            HDC dc = CreateCompatibleDC(target);
-            HBITMAP bmp = CreateCompatibleBitmap(target, std::max(1L, rc.right), std::max(1L, rc.bottom));
-            HGDIOBJ ob = SelectObject(dc, bmp);
-            FillRect(dc, &rc, Brush(color::Back));
-            int head = TabHeight(h);
-            RECT line = { 0, head, rc.right, head + 1 };
-            FillRect(dc, &line, Brush(color::Line));
-            std::vector<RECT> r = TabRects(h);
-            SetBkMode(dc, TRANSPARENT);
-            for (size_t i = 0; i < r.size(); i++)
-            {
-                bool sel = (int)i == s->sel;
-                SetTextColor(dc, sel ? color::Strong : ((int)i == s->hover ? color::Text : color::Dim));
-                HGDIOBJ of = SelectObject(dc, sel ? FontBold : FontUI);
-                DrawTextW(dc, s->names[i].c_str(), -1, &r[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                SelectObject(dc, of);
-                if (sel)
-                {
-                    RECT u = { r[i].left + S(4), head - S(2), r[i].right - S(4), head };
-                    FillRect(dc, &u, Brush(color::Accent));
-                }
-            }
-            BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-            SelectObject(dc, ob);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            EndPaint(h, &ps);
-            return 0;
-        }
-        }
-        return DefWindowProcW(h, m, wp, lp);
-    }
-
-    int TabAdd(HWND h, const wstring& text)
-    {
-        TabsState* s = TabsOf(h);
-        s->names.push_back(text);
-        InvalidateRect(h, nullptr, FALSE);
-        return (int)s->names.size() - 1;
-    }
-
-    int TabIndex(HWND h) { return TabsOf(h)->sel; }
-
-    void TabSelect(HWND h, int index)
-    {
-        TabsState* s = TabsOf(h);
-        if (index == s->sel || index < 0 || index >= (int)s->names.size()) return;
-        s->sel = index;
-        InvalidateRect(h, nullptr, FALSE);
-        Fire(h, false);
-    }
-
     // ---------- progress line ----------
 
     struct ProgressState
     {
-        int value = 0, phase = 0;
+        int phase = 0;
         bool marquee = false, still = false;   // still: animations of Windows off
     };
 
@@ -1004,20 +665,12 @@ namespace ui
                 f.left = s->still ? ((int)rc.right - w) / 2 : (int)((rc.right + w) * (s->phase / 120.0)) - w;
                 f.right = f.left + w;
             }
-            else f.right = rc.right * s->value / 100;
-            if (s->marquee || s->value > 0) FillRect(dc, &f, Brush(color::Accent));
+            if (s->marquee) FillRect(dc, &f, Brush(color::Accent));
             EndPaint(h, &ps);
             return 0;
         }
         }
         return DefWindowProcW(h, m, wp, lp);
-    }
-
-    void ProgressValue(HWND p, int value)
-    {
-        ProgressState* s = ProgressOf(p);
-        int v = std::max(0, std::min(100, value));
-        if (v != s->value) { s->value = v; InvalidateRect(p, nullptr, FALSE); }
     }
 
     void ProgressMarquee(HWND p, bool on)
@@ -1034,165 +687,12 @@ namespace ui
         InvalidateRect(p, nullptr, FALSE);
     }
 
-    // ---------- menus ----------
-    // Owner-drawn items (WM_MEASUREITEM / WM_DRAWITEM go to a hidden owner
-    // window), the menu background from SetMenuInfo, and the frame of the
-    // menu window (#32768, caught by a CBT hook while it is created) painted
-    // in WM_NCPAINT / WM_PRINT. Works without the theme service (WinPE).
-
-    static const int MenuPadX = 14, MenuGapKey = 36;
-
-    static void MenuFrame(HWND h, HDC dc)
-    {
-        RECT wr, cr;
-        GetWindowRect(h, &wr);
-        GetClientRect(h, &cr);
-        MapWindowPoints(h, nullptr, (POINT*)&cr, 2);
-        OffsetRect(&cr, -wr.left, -wr.top);
-        OffsetRect(&wr, -wr.left, -wr.top);
-        int saved = SaveDC(dc);
-        ExcludeClipRect(dc, cr.left, cr.top, cr.right, cr.bottom);
-        FillRect(dc, &wr, Brush(color::Panel));
-        HBRUSH border = Brush(color::Border);
-        FrameRect(dc, &wr, border);
-        RestoreDC(dc, saved);
-    }
-
-    static LRESULT CALLBACK MenuWindowSub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
-    {
-        switch (m)
-        {
-        case WM_NCPAINT:
-        {
-            HDC dc = GetWindowDC(h);
-            MenuFrame(h, dc);
-            ReleaseDC(h, dc);
-            return 0;
-        }
-        case WM_PRINT:
-        {
-            // the fade animation draws the menu through WM_PRINT
-            LRESULT r = DefSubclassProc(h, m, wp, lp);
-            if (lp & PRF_NONCLIENT) MenuFrame(h, (HDC)wp);
-            return r;
-        }
-        case WM_NCDESTROY:
-            RemoveWindowSubclass(h, MenuWindowSub, id);
-            break;
-        }
-        return DefSubclassProc(h, m, wp, lp);
-    }
-
-    static HHOOK menuHook;
-
-    static LRESULT CALLBACK MenuHook(int code, WPARAM wp, LPARAM lp)
-    {
-        if (code == HCBT_CREATEWND)
-        {
-            HWND h = (HWND)wp;
-            wchar_t cls[16] = {};
-            GetClassNameW(h, cls, 16);
-            if (wcscmp(cls, L"#32768") == 0)
-            {
-                SetWindowSubclass(h, MenuWindowSub, 1, 0);
-                // Windows 11: the color of the rounded frame (ignored before)
-                COLORREF c = color::Border;
-                DwmSetWindowAttribute(h, 34 /* DWMWA_BORDER_COLOR */, &c, sizeof c);
-            }
-        }
-        return CallNextHookEx(menuHook, code, wp, lp);
-    }
-
-    static LRESULT CALLBACK MenuOwnerProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-    {
-        switch (m)
-        {
-        case WM_MEASUREITEM:
-        {
-            MEASUREITEMSTRUCT* mi = (MEASUREITEMSTRUCT*)lp;
-            if (mi->CtlType != ODT_MENU) break;
-            const MenuItem* it = (const MenuItem*)mi->itemData;
-            if (!it || (it->id == 0 && it->text.empty()))
-            {
-                mi->itemWidth = 0;
-                mi->itemHeight = S(9);
-                return TRUE;
-            }
-            int w = S(MenuPadX) + TextWidth(FontUI, it->text) + S(MenuPadX);
-            if (!it->key.empty()) w += S(MenuGapKey) + TextWidth(FontUI, it->key);
-            mi->itemWidth = (UINT)w;
-            mi->itemHeight = (UINT)std::max(TextHeight(FontUI) + S(10), S(26));
-            return TRUE;
-        }
-        case WM_DRAWITEM:
-        {
-            const DRAWITEMSTRUCT* d = (const DRAWITEMSTRUCT*)lp;
-            if (d->CtlType != ODT_MENU) break;
-            const MenuItem* it = (const MenuItem*)d->itemData;
-            HDC dc = d->hDC;
-            RECT r = d->rcItem;
-            FillRect(dc, &r, Brush(color::Panel));
-            if (!it || (it->id == 0 && it->text.empty()))
-            {
-                RECT line = { r.left + S(8), (r.top + r.bottom) / 2, r.right - S(8), (r.top + r.bottom) / 2 + 1 };
-                FillRect(dc, &line, Brush(color::Border));
-                return TRUE;
-            }
-            bool grey = (d->itemState & (ODS_GRAYED | ODS_DISABLED)) != 0;
-            bool hot = (d->itemState & ODS_SELECTED) != 0 && !grey;
-            if (hot)
-            {
-                RECT sel = { r.left + S(3), r.top + S(1), r.right - S(3), r.bottom - S(1) };
-                FillRect(dc, &sel, Brush(color::Selected));
-            }
-            HGDIOBJ old = SelectObject(dc, FontUI);
-            SetBkMode(dc, TRANSPARENT);
-            RECT t = { r.left + S(MenuPadX), r.top, r.right - S(MenuPadX), r.bottom };
-            SetTextColor(dc, grey ? color::Dim : hot ? color::Strong : color::Text);
-            DrawTextW(dc, it->text.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            if (!it->key.empty())
-            {
-                SetTextColor(dc, grey ? color::Dim : hot ? color::Strong : color::Dim);
-                DrawTextW(dc, it->key.c_str(), -1, &t, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-            SelectObject(dc, old);
-            return TRUE;
-        }
-        }
-        return DefWindowProcW(h, m, wp, lp);
-    }
-
-    int PopupMenu(HWND owner, POINT pt, const std::vector<MenuItem>& items)
-    {
-        if (items.empty()) return 0;
-        HWND host = CreateWindowExW(WS_EX_TOOLWINDOW, MenuClass, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, Inst, nullptr);
-        if (!host) return 0;
-        HMENU m = CreatePopupMenu();
-        for (const MenuItem& it : items)
-        {
-            UINT flags = MF_OWNERDRAW;
-            if (it.id == 0 && it.text.empty()) flags |= MF_SEPARATOR;
-            else if (!it.enabled || it.id == 0) flags |= MF_GRAYED;
-            AppendMenuW(m, flags, (UINT_PTR)it.id, (LPCWSTR)&it);
-        }
-        MENUINFO mi = { sizeof mi };
-        mi.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
-        mi.hbrBack = Brush(color::Panel);
-        SetMenuInfo(m, &mi);
-        menuHook = SetWindowsHookExW(WH_CBT, MenuHook, nullptr, GetCurrentThreadId());
-        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, host, nullptr);
-        if (menuHook) { UnhookWindowsHookEx(menuHook); menuHook = nullptr; }
-        DestroyMenu(m);
-        DestroyWindow(host);
-        return cmd;
-    }
-
     // ---------- start ----------
 
     void Init(HINSTANCE inst)
     {
         Inst = inst;
-        INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES };
+        INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES };
         InitCommonControlsEx(&icc);
         HDC dc = GetDC(nullptr);
         Scale = GetDeviceCaps(dc, LOGPIXELSY) / 96.0f;
@@ -1212,14 +712,8 @@ namespace ui
         wc.lpfnWndProc = CheckProc;
         wc.lpszClassName = CheckClass;
         RegisterClassExW(&wc);
-        wc.lpfnWndProc = TabsProc;
-        wc.lpszClassName = TabsClass;
-        RegisterClassExW(&wc);
         wc.lpfnWndProc = ProgressProc;
         wc.lpszClassName = ProgressClass;
-        RegisterClassExW(&wc);
-        wc.lpfnWndProc = MenuOwnerProc;
-        wc.lpszClassName = MenuClass;
         RegisterClassExW(&wc);
     }
 
@@ -1267,7 +761,6 @@ namespace ui
     int MessageLoop()
     {
         MSG msg = {};
-        HWND focus = nullptr;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         {
             HWND top = GetAncestor(msg.hwnd, GA_ROOT);
@@ -1276,9 +769,6 @@ namespace ui
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            // the focus moved (Tab): a control outside a scrolled page comes into view
-            HWND f = GetFocus();
-            if (f != focus) { focus = f; if (f && !scrollers.empty()) ScrollIntoView(f); }
         }
         return (int)msg.wParam;
     }
@@ -1297,14 +787,6 @@ namespace ui
         return win;
     }
 
-    bool FitsWorkArea(int w, int h)
-    {
-        RECT rc = { 0, 0, S(w), S(h) }, work;
-        AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_CONTROLPARENT);
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        return rc.right - rc.left <= work.right - work.left && rc.bottom - rc.top <= work.bottom - work.top;
-    }
-
     void FitToWorkArea(HWND top)
     {
         MONITORINFO mi = { sizeof mi };
@@ -1319,23 +801,6 @@ namespace ui
             SetWindowPos(top, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    HWND ScrollHost(HWND parent, int minW, int minH, HWND& inner)
-    {
-        HWND v = CreateWindowExW(WS_EX_CONTROLPARENT, PanelClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-            0, 0, 10, 10, parent, nullptr, Inst, nullptr);
-        backColors[v] = color::Back;
-        // dark scroll bars in the dark theme
-        SetWindowTheme(v, ThemeApp(L"DarkMode_Explorer"), nullptr);
-        inner = Panel(v, color::Back);
-        ScrollState s;
-        s.inner = inner;
-        s.minW = minW;
-        s.minH = minH;
-        scrollers[v] = s;
-        layouts[v] = [v](int, int) { UpdateScroll(v); };
-        return v;
-    }
-
     HWND Panel(HWND parent, COLORREF back)
     {
         HWND p = CreateWindowExW(WS_EX_CONTROLPARENT, PanelClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
@@ -1344,37 +809,12 @@ namespace ui
         return p;
     }
 
-    int GroupTop() { return TextHeight(FontBold) + S(4); }
-
-    HWND Group(HWND parent, const wstring& title)
-    {
-        HWND g = Panel(parent, color::Back);
-        painters[g] = [title](HDC dc, const RECT& r)
-        {
-            int th = TextHeight(FontBold), y = th / 2;
-            RECT frame = { 0, y, r.right, r.bottom };
-            FrameRect(dc, &frame, Brush(color::Line));
-            HGDIOBJ o = SelectObject(dc, FontBold);
-            RECT tr = { S(8), 0, S(8) + TextWidth(FontBold, title) + S(4), th };
-            FillRect(dc, &tr, Brush(color::Back));
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, color::Dim);
-            DrawTextW(dc, title.c_str(), -1, &tr, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, o);
-        };
-        return g;
-    }
-
-    void SetBack(HWND panel, COLORREF back) { backColors[panel] = back; InvalidateRect(panel, nullptr, TRUE); }
     void SetLayout(HWND panel, std::function<void(int, int)> f) { layouts[panel] = f; }
-    void SetPaint(HWND panel, std::function<void(HDC, const RECT&)> f) { painters[panel] = f; }
     void SetMinSize(HWND top, int w, int h) { minSizes[top] = SIZE{ w, h }; }
     void OnClose(HWND top, std::function<bool()> f) { closers[top] = f; }
     void OnDestroy(HWND top, Fn f) { destroyers[top] = f; }
     void SetTimer(HWND w, UINT_PTR id, UINT ms, Fn f) { timers[std::make_pair(w, id)] = f; ::SetTimer(w, id, ms, nullptr); }
     void KillTimer(HWND w, UINT_PTR id) { ::KillTimer(w, id); timers.erase(std::make_pair(w, id)); }
-    void Post(HWND w, Fn f) { PostMessageW(w, WM_APP_POST, 0, (LPARAM)new Fn(f)); }
-
     void Relayout(HWND panel)
     {
         RECT rc;
@@ -1397,13 +837,6 @@ namespace ui
         HWND h = Child(L"STATIC", parent, text, SS_NOPREFIX | (style ? style : SS_LEFT));
         if (font) SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
         foreColors[h] = fore;
-        return h;
-    }
-
-    HWND Link(HWND parent, const wstring& text)
-    {
-        HWND h = Label(parent, text, FontUI, color::AccentSoft, SS_LEFT | SS_NOTIFY);
-        SetWindowSubclass(h, LinkSub, 1, 0);
         return h;
     }
 
@@ -1432,69 +865,17 @@ namespace ui
         return h;
     }
 
-    HWND Combo(HWND parent, bool editable)
+    HWND Combo(HWND parent)
     {
-        HWND h = Child(L"COMBOBOX", parent, L"", WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL | (editable ? CBS_DROPDOWN : CBS_DROPDOWNLIST));
+        HWND h = Child(L"COMBOBOX", parent, L"", WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL | CBS_DROPDOWNLIST);
         SetWindowTheme(h, ThemeApp(L"DarkMode_CFD"), nullptr);
-        if (editable) SetWindowSubclass(h, EditComboSub, 1, 0);
         return h;
     }
 
-    HWND Number(HWND parent, int min, int max, int value)
-    {
-        HWND e = Edit(parent, ES_NUMBER);
-        HWND u = CreateWindowExW(0, UPDOWN_CLASSW, L"", WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ARROWKEYS | UDS_NOTHOUSANDS | UDS_HOTTRACK,
-            0, 0, 10, 10, parent, nullptr, Inst, nullptr);
-        SetWindowTheme(u, ThemeApp(L"DarkMode_Explorer"), nullptr);
-        SendMessageW(u, UDM_SETBUDDY, (WPARAM)e, 0);
-        SendMessageW(u, UDM_SETRANGE32, (WPARAM)min, (LPARAM)max);
-        SendMessageW(u, UDM_SETPOS32, 0, (LPARAM)value);
-        upDowns[e] = u;
-        return e;
-    }
-
-    int NumberValue(HWND h)
-    {
-        auto it = upDowns.find(h);
-        int lo = 0, hi = 0;
-        if (it != upDowns.end()) SendMessageW(it->second, UDM_GETRANGE32, (WPARAM)&lo, (LPARAM)&hi);
-        long long v;
-        if (!wimsmith::TryParseLong(GetText(h), v)) return lo;
-        if (it != upDowns.end()) v = std::max<long long>(lo, std::min<long long>(hi, v));
-        return (int)v;
-    }
-
-    void SetNumber(HWND h, int value)
-    {
-        auto it = upDowns.find(h);
-        if (it != upDowns.end()) SendMessageW(it->second, UDM_SETPOS32, 0, (LPARAM)value);
-        else SetText(h, std::to_wstring(value));
-    }
-
-    void NumberStep(HWND h, int step)
-    {
-        auto it = upDowns.find(h);
-        if (it == upDowns.end()) return;
-        UDACCEL a = { 0, (UINT)step };
-        SendMessageW(it->second, UDM_SETACCEL, 1, (LPARAM)&a);
-    }
-
-    static HWND CheckCore(HWND parent, const wstring& text, bool radio, int group)
+    HWND Check(HWND parent, const wstring& text)
     {
         HWND h = Child(CheckClass, parent, text, WS_TABSTOP);
-        CheckState* s = StateOf(h);
-        s->radio = radio;
-        s->group = group;
         AccCheckState(h, false);
-        return h;
-    }
-
-    HWND Check(HWND parent, const wstring& text) { return CheckCore(parent, text, false, 0); }
-    HWND Radio(HWND parent, const wstring& text, int group) { return CheckCore(parent, text, true, group); }
-
-    HWND Tabs(HWND parent)
-    {
-        HWND h = CreateWindowExW(0, TabsClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, parent, nullptr, Inst, nullptr);
         return h;
     }
 
@@ -1503,11 +884,6 @@ namespace ui
     static LRESULT ListDraw(HWND list, NMLVCUSTOMDRAW* cd)
     {
         int row = (int)cd->nmcd.dwItemSpec;
-        auto bold = [list, row]
-        {
-            auto b = boldRows.find(list);
-            return b != boldRows.end() && row < (int)b->second.size() && b->second[row];
-        };
         switch (cd->nmcd.dwDrawStage)
         {
         case CDDS_PREPAINT:
@@ -1518,7 +894,6 @@ namespace ui
             if (ListView_GetItemState(list, row, LVIS_SELECTED)) return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
             cd->clrTextBk = color::Panel;
             cd->clrText = color::Text;
-            if (bold()) { SelectObject(cd->nmcd.hdc, FontBold); return CDRF_NEWFONT; }
             return CDRF_DODEFAULT;
         case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
         {
@@ -1556,7 +931,7 @@ namespace ui
             RECT t = { r.left + S(6), r.top, r.right - S(6), r.bottom };
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, color::Strong);
-            HGDIOBJ o = SelectObject(dc, bold() ? FontBold : FontUI);
+            HGDIOBJ o = SelectObject(dc, FontUI);
             DrawTextW(dc, text, -1, &t, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
                 | ((c.fmt & LVCFMT_JUSTIFYMASK) == LVCFMT_RIGHT ? DT_RIGHT : DT_LEFT));
             SelectObject(dc, o);
@@ -1696,7 +1071,7 @@ namespace ui
         return h;
     }
 
-    int ListAdd(HWND list, const std::vector<wstring>& cells, bool bold)
+    int ListAdd(HWND list, const std::vector<wstring>& cells)
     {
         LVITEMW it = {};
         it.mask = LVIF_TEXT;
@@ -1704,16 +1079,12 @@ namespace ui
         it.pszText = (LPWSTR)(cells.empty() ? L"" : cells[0].c_str());
         int row = ListView_InsertItem(list, &it);
         for (size_t i = 1; i < cells.size(); i++) ListView_SetItemText(list, row, (int)i, (LPWSTR)cells[i].c_str());
-        std::vector<bool>& b = boldRows[list];
-        if ((int)b.size() <= row) b.resize(row + 1, false);
-        b[row] = bold;
         return row;
     }
 
     void ListClear(HWND list)
     {
         ListView_DeleteAllItems(list);
-        boldRows[list].clear();
     }
 
     int ListSelected(HWND list) { return ListView_GetNextItem(list, -1, LVNI_SELECTED); }
@@ -1768,19 +1139,14 @@ namespace ui
     {
         if ((IsWindowEnabled(h) != 0) == on) return;
         EnableWindow(h, on);
-        auto it = upDowns.find(h);
-        if (it != upDowns.end()) EnableWindow(it->second, on);
         if (!on && hovered == h) hovered = nullptr;
     }
 
     void Show(HWND h, bool on)
     {
         ShowWindow(h, on ? SW_SHOWNA : SW_HIDE);
-        auto it = upDowns.find(h);
-        if (it != upDowns.end()) ShowWindow(it->second, on ? SW_SHOWNA : SW_HIDE);
     }
 
-    int ComboCount(HWND h) { return (int)SendMessageW(h, CB_GETCOUNT, 0, 0); }
     int ComboIndex(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
 
     void ComboSelect(HWND h, int index)
@@ -1799,16 +1165,6 @@ namespace ui
         if (had) Fire(h, false);
     }
 
-    wstring ComboItem(HWND h, int index)
-    {
-        int n = (int)SendMessageW(h, CB_GETLBTEXTLEN, (WPARAM)index, 0);
-        if (n < 0) return wstring();
-        wstring s((size_t)n + 1, L'\0');
-        SendMessageW(h, CB_GETLBTEXT, (WPARAM)index, (LPARAM)&s[0]);
-        s.resize(n);
-        return s;
-    }
-
     int TextWidth(HFONT font, const wstring& text)
     {
         HDC dc = GetDC(nullptr);
@@ -1820,43 +1176,13 @@ namespace ui
         return r.right;
     }
 
-    int TextHeight(HFONT font)
-    {
-        HDC dc = GetDC(nullptr);
-        HGDIOBJ o = SelectObject(dc, font ? font : FontUI);
-        TEXTMETRICW tm;
-        GetTextMetricsW(dc, &tm);
-        SelectObject(dc, o);
-        ReleaseDC(nullptr, dc);
-        return tm.tmHeight;
-    }
-
     int CheckWidth(HWND check) { return S(14) + S(6) + TextWidth(FontOf(check), GetText(check)) + S(4); }
 
     void Move(HWND h, int x, int y, int w, int hgt)
     {
-        auto it = upDowns.find(h);
-        if (it != upDowns.end())
-        {
-            int uw = GetSystemMetrics(SM_CXVSCROLL);
-            MoveWindow(h, x, y, std::max(0, w - uw), hgt, TRUE);
-            MoveWindow(it->second, x + w - uw, y, uw, hgt, TRUE);
-            return;
-        }
         // a combo box: the height of its list
         if (ClassOf(h) == L"ComboBox") hgt = S(300);
         MoveWindow(h, x, y, std::max(0, w), std::max(0, hgt), TRUE);
-    }
-
-    int TextHeightWrapped(HFONT font, const wstring& text, int width)
-    {
-        HDC dc = GetDC(nullptr);
-        HGDIOBJ o = SelectObject(dc, font ? font : FontUI);
-        RECT r = { 0, 0, std::max(1, width), 0 };
-        DrawTextW(dc, text.c_str(), (int)text.size(), &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-        SelectObject(dc, o);
-        ReleaseDC(nullptr, dc);
-        return r.bottom;
     }
 
     // ---------- messages and dialogs ----------
@@ -1889,7 +1215,7 @@ namespace ui
         return S_OK;
     }
 
-    bool Confirm(const wstring& text, UINT icon, const wstring& yes, const wstring& no)
+    bool Confirm(const wstring& text, UINT icon, const wstring& yes, const wstring& no, const wstring& hideText, bool* hide)
     {
         HWND o = ActiveOwner();
         TASKDIALOG_BUTTON b[2] = { { 100, yes.c_str() }, { 101, no.c_str() } };
@@ -1908,8 +1234,12 @@ namespace ui
         c.nDefaultButton = 100;
         c.pfCallback = ConfirmProc;
         c.lpCallbackData = o ? 0 : 1;
+        if (hide) c.pszVerificationText = hideText.c_str();
         int pressed = 0;
-        if (FAILED(TaskDialogIndirect(&c, &pressed, nullptr, nullptr))) return YesNo(text, icon);
+        BOOL ticked = FALSE;
+        HRESULT hr = TaskDialogIndirect(&c, &pressed, nullptr, &ticked);
+        if (hide) *hide = SUCCEEDED(hr) && ticked;
+        if (FAILED(hr)) return YesNo(text, icon);
         return pressed == 100;   // Esc / the close box: IDCANCEL
     }
 
@@ -1958,48 +1288,4 @@ namespace ui
     }
 
     // (the file dialogs are in filedlg.cpp)
-
-    // ---------- row layout ----------
-
-    Item Field(HWND h, int w) { Item i; i.h = h; i.w = w; i.top = 5; i.right = 6; i.height = 23; return i; }
-    Item Fill(HWND h) { Item i = Field(h, 0); i.fill = true; return i; }
-    Item Btn(HWND h, int w) { Item i; i.h = h; i.w = w; i.top = 2; i.right = 8; i.height = 28; return i; }
-    Item Box(HWND h) { Item i; i.h = h; i.top = 7; i.right = 16; i.height = 20; return i; }
-    Item Txt(HWND h, int left, int right) { Item i; i.h = h; i.left = left; i.top = 8; i.right = right; i.height = 18; return i; }
-
-    void Grid::Add(const wstring& label, std::initializer_list<Item> items)
-    {
-        Row r;
-        r.label = Label(parent, label, FontBold, color::Dim, SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS);
-        r.items.assign(items.begin(), items.end());
-        rows.push_back(r);
-    }
-
-    void Grid::PlaceRow(const std::vector<Item>& items, int x, int y, int w)
-    {
-        int cx = x, end = x + w;
-        for (const Item& it : items)
-        {
-            // hidden items take no room (the style: a page of another tab is hidden as a whole)
-            if (!it.h || !(GetWindowLongPtrW(it.h, GWL_STYLE) & WS_VISIBLE)) continue;
-            cx += S(it.left);
-            int width;
-            if (it.fill) width = end - cx - S(it.right);
-            else if (it.w > 0) width = S(it.w);
-            else width = ClassOf(it.h) == CheckClass ? CheckWidth(it.h) : TextWidth(FontOf(it.h), GetText(it.h)) + S(2);
-            Move(it.h, cx, y + S(it.top), width, S(it.height));
-            cx += width + S(it.right);
-        }
-    }
-
-    int Grid::Place(int x, int y, int w)
-    {
-        for (const Row& r : rows)
-        {
-            Move(r.label, x, y, S(labelWidth), S(rowHeight));
-            PlaceRow(r.items, x + S(labelWidth), y, w - S(labelWidth));
-            y += S(rowHeight);
-        }
-        return y;
-    }
 }

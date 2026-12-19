@@ -8,7 +8,7 @@
 //    BootHop.exe --helper <work folder>  the elevated helper (helper.cpp)
 //    BootHop.exe --cleanup <sdi> <time>  at logon: deletes the copied
 //                                         boot.sdi after a restart
-//    BootHop /boot | /status | /cancel | /menu   the command line (cli.cpp)
+//    BootHop /boot | /status | /cancel   the command line (cli.cpp)
 //  Each start of the GUI brings the right-click menu items of
 //  .wim / .vhd / .vhdx up to date when it is on (menu.cpp).
 // ============================================================
@@ -94,7 +94,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         LocalFree(argv);
     }
     if (!args.empty() && args[0] == L"--helper") return RunHelper(args);
-    if (args.size() >= 3 && args[0] == L"--cleanup") { DropOwnConsole(); return RunSdiCleanup(args[1], args[2]); }
+    if (args.size() >= 3 && args[0] == L"--cleanup") { DropOwnConsole(); return RunSdiCleanup(args[1], args[2], args.size() > 3 ? args[3] : L""); }
 
     // the file given is relative to the folder it was started from
     bool add = args.size() >= 2 && args[0] == L"--add";

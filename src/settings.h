@@ -28,6 +28,17 @@ namespace wimsmith
     // DeleteSdi (DWORD; the check box); without that value delete_sdi of BootHop.ini
     bool DeleteSdiSetting();
     bool SetDeleteSdiSetting(bool on);
+    // a VHD started from a child (a differencing disk next to it), so the file
+    // itself stays as it is: HKCU\Software\BootHop, ChildVhd (default off); the
+    // child deleted after the restart: DeleteChild (default on)
+    bool ChildVhdSetting();
+    bool SetChildVhdSetting(bool on);
+    bool DeleteChildSetting();
+    bool SetDeleteChildSetting(bool on);
+    // the question before a boot entry is made: ConfirmBoot (default on; off with
+    // "do not show this again" in it, on again with the check box of the list window)
+    bool ConfirmBootSetting();
+    bool SetConfirmBootSetting(bool on);
     bool FirmwareUefi();                  // false = BIOS (winload.exe instead of winload.efi)
     // the drive is encrypted with BitLocker (on, suspended, locked, en- / decrypting)
     bool BitLockerOn(wchar_t drive);

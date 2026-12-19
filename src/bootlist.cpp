@@ -18,7 +18,8 @@ namespace wimsmith
 
     static wstring ListFile() { return Combine(ExeDir(), L"BootHop.list"); }
 
-    static std::vector<wstring> LoadList()
+    // error: "" = read (or no list yet), else why not
+    static std::vector<wstring> LoadList(wstring& error)
     {
         std::vector<wstring> files;
         wstring f = ListFile();
@@ -34,17 +35,22 @@ namespace wimsmith
                 if (!seen) files.push_back(t);
             }
         }
-        catch (const HelperError&) {}
+        catch (const HelperError& e) { error = e.msg; }
         return files;
     }
 
-    // "" = saved, else the error
+    // "" = saved, else the error. Written to a new file that then takes the
+    // place of the list: a write that fails half way leaves the old list
     static wstring SaveList(const std::vector<wstring>& files)
     {
         wstring text;
         for (const wstring& f : files) text += f + L"\r\n";
-        if (WriteBytes(ListFile(), "\xEF\xBB\xBF" + ToUtf8(text))) return wstring();
-        return ErrorMessage(GetLastError());
+        wstring temp = ListFile() + L".new";
+        if (WriteBytes(temp, "\xEF\xBB\xBF" + ToUtf8(text))
+            && MoveFileExW(temp.c_str(), ListFile().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return wstring();
+        DWORD e = GetLastError();
+        DeleteFileW(temp.c_str());
+        return ErrorMessage(e);
     }
 
     static wstring SizeText(long long bytes)
@@ -174,11 +180,14 @@ namespace wimsmith
             return 0;
         }
 
-        std::vector<wstring> files = LoadList();
+        // a list that was not read is not written either: it would be replaced
+        // by the few files added now
+        wstring readError;
+        std::vector<wstring> files = LoadList(readError);
 
-        HWND w = TopWindow(L"BootHop", 890, 420, nullptr);
+        HWND w = TopWindow(L"BootHop", 890, 450, nullptr);
         Main = w;
-        SetMinSize(w, 720, 300);   // the three check boxes in a row above the buttons
+        SetMinSize(w, 720, 330);   // the check boxes in two rows above the buttons
         HWND hint = Label(w, L::T(L"ob.hint"), nullptr, color::Dim);
         // the start made last, while it is pending (ramboot.cpp PendingBoot), in place of the hint
         HWND pendingLabel = Label(w, L"", nullptr, color::Accent);
@@ -206,6 +215,17 @@ namespace wimsmith
         HWND chkDel = Check(w, L::T(L"ob.delete_sdi"));
         SetChecked(chkDel, DeleteSdiSetting());
         Tooltip(chkDel, L::T(L"ob.delete_sdi_tip"));
+        // a VHD started from a child, and the child deleted after the restart
+        HWND chkChild = Check(w, L::T(L"ob.child"));
+        SetChecked(chkChild, ChildVhdSetting());
+        Tooltip(chkChild, L::T(L"ob.child_tip"));
+        HWND chkDelChild = Check(w, L::T(L"ob.delete_child"));
+        SetChecked(chkDelChild, DeleteChildSetting());
+        Tooltip(chkDelChild, L::T(L"ob.delete_child_tip"));
+        Enable(chkDelChild, Checked(chkChild));
+        HWND chkAsk = Check(w, L::T(L"ob.confirm"));
+        SetChecked(chkAsk, ConfirmBootSetting());
+        Tooltip(chkAsk, L::T(L"ob.confirm_tip"));
         HWND btnAdd = Button(w, L::T(L"ob.add")), btnRemove = Button(w, L::T(L"ob.remove"));
         HWND btnBoot = Button(w, L::T(L"ob.boot")), btnClose = Button(w, L::T(L"ob.close"));
         Primary(btnBoot, false);
@@ -255,8 +275,9 @@ namespace wimsmith
             }
             update();
         };
-        auto save = [&files]
+        auto save = [&files, &readError]
         {
+            if (!readError.empty()) { Info(L::F(L"ob.read_failed", readError), MB_ICONWARNING); return; }
             wstring e = SaveList(files);
             if (!e.empty()) Info(L::F(L"ob.save_failed", ListFile(), e), MB_ICONWARNING);
         };
@@ -322,6 +343,7 @@ namespace wimsmith
             removedFile.clear();
             RunOneTimeBoot(f);
             fill(sel);   // the size may have changed (boot index written)
+            SetChecked(chkAsk, ConfirmBootSetting());   // "do not show this again"
             showPending();
         };
         auto cancelBoot = [=]
@@ -340,8 +362,9 @@ namespace wimsmith
             Move(btnUndo, cw - m - bw, S(10), bw, bh);
             Move(removedLabel, m, S(14), cw - 2 * m - bw - S(8), S(22));
             int by = ch - m - bh;
-            // the options in a row of their own between the list and the buttons
-            int oy = by - S(8) - S(22);
+            // the options in two rows between the list and the buttons (the
+            // menu and the WIM; the VHD and the question)
+            int oy2 = by - S(8) - S(22), oy = oy2 - S(4) - S(22);
             int top = S(10) + bh + S(8);
             Move(list, m, top, cw - 2 * m, oy - S(8) - top);
             int x = m;
@@ -350,6 +373,9 @@ namespace wimsmith
             Move(chkSdi, x, oy, CheckWidth(chkSdi), S(22));
             x += CheckWidth(chkSdi) + S(24);
             Move(chkDel, x, oy, CheckWidth(chkDel), S(22));
+            Move(chkChild, m, oy2, CheckWidth(chkChild), S(22));
+            Move(chkDelChild, m + CheckWidth(chkChild) + S(24), oy2, CheckWidth(chkDelChild), S(22));
+            Move(chkAsk, m + CheckWidth(chkChild) + CheckWidth(chkDelChild) + S(48), oy2, CheckWidth(chkAsk), S(22));
             Move(btnAdd, m, by, bw, bh);
             Move(btnRemove, m + bw + S(8), by, bw, bh);
             Move(btnClose, cw - m - bw, by, bw, bh);
@@ -372,6 +398,19 @@ namespace wimsmith
         OnClick(chkDel, [chkDel]
         {
             if (!SetDeleteSdiSetting(Checked(chkDel))) { Info(L::T(L"ob.setting_failed"), MB_ICONWARNING); SetChecked(chkDel, DeleteSdiSetting()); }
+        });
+        OnClick(chkChild, [chkChild, chkDelChild]
+        {
+            if (!SetChildVhdSetting(Checked(chkChild))) { Info(L::T(L"ob.setting_failed"), MB_ICONWARNING); SetChecked(chkChild, ChildVhdSetting()); }
+            Enable(chkDelChild, Checked(chkChild));
+        });
+        OnClick(chkDelChild, [chkDelChild]
+        {
+            if (!SetDeleteChildSetting(Checked(chkDelChild))) { Info(L::T(L"ob.setting_failed"), MB_ICONWARNING); SetChecked(chkDelChild, DeleteChildSetting()); }
+        });
+        OnClick(chkAsk, [chkAsk]
+        {
+            if (!SetConfirmBootSetting(Checked(chkAsk))) { Info(L::T(L"ob.setting_failed"), MB_ICONWARNING); SetChecked(chkAsk, ConfirmBootSetting()); }
         });
         OnClick(btnCancel, cancelBoot);
         OnClick(btnUndo, undo);
@@ -403,6 +442,7 @@ namespace wimsmith
         release();
         lastFocus = files.empty() ? btnAdd : list;
         SetFocus(files.empty() ? btnAdd : list);
+        if (!readError.empty() && addFile.empty()) save();   // tells it (with a file to add: told already)
         int rc = MessageLoop();
         Main = nullptr;
         lastFocus = nullptr;

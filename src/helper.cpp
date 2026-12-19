@@ -81,8 +81,13 @@ namespace wimsmith
     // the loader of a VHD (BootHop only)
     static const wchar_t* const VhdLoaderId = L"{7a3c1e52-4f0b-4d5e-9a61-3b2d8c0f9e13}";
 
-    // a value of bcdedit as one argument: quoted (the path may have spaces)
-    static wstring BcdArg(const wstring& v) { return L"\"" + v + L"\""; }
+    // a value of bcdedit as one argument: quoted (the path may have spaces);
+    // a "\" at the end is doubled, else it would escape the closing quote
+    static wstring BcdArg(const wstring& v)
+    {
+        size_t tail = v.size() - (v.find_last_not_of(L'\\') + 1);
+        return L"\"" + v + wstring(tail, L'\\') + L"\"";
+    }
 
     static int Bcdedit(const wstring& args, bool quiet = false)
     {
@@ -98,12 +103,36 @@ namespace wimsmith
         return rc;
     }
 
-    // all entries of BootHop (the RAM disk ones are WimSmith's too)
-    static void DeleteRamEntries()
+    // the output of bcdedit (its element names are English in every language of Windows)
+    static std::vector<wstring> BcdLines(const wstring& args, int& rc)
     {
-        Bcdedit(L"/delete " + wstring(RamLoaderId) + L" /f", true);
-        Bcdedit(L"/delete " + wstring(RamOptionsId) + L" /f", true);
-        Bcdedit(L"/delete " + wstring(VhdLoaderId) + L" /f", true);
+        std::string out, err;
+        rc = RunProcess(Combine(SystemDir(), L"bcdedit.exe"), args, out, err);
+        return SplitLines(FromCodePage(out + err, CP_OEMCP));
+    }
+
+    // all entries of BootHop (the RAM disk ones are WimSmith's too); false = one
+    // is still there (the second try puts the reason of bcdedit into the log)
+    static bool DeleteRamEntries()
+    {
+        bool gone = true;
+        for (const wchar_t* id : { RamLoaderId, RamOptionsId, VhdLoaderId })
+        {
+            wstring args = L"/delete " + wstring(id) + L" /f";
+            Bcdedit(args, true);
+            int rc = 0;
+            BcdLines(L"/enum " + wstring(id), rc);
+            if (rc == 0 && Bcdedit(args) != 0) gone = false;
+        }
+        return gone;
+    }
+
+    // a step of bcdedit failed: the half made entry deleted. The entry of an
+    // earlier job is gone too; "STATE none" tells the window so
+    static int NotMade(int rc, const wstring& step)
+    {
+        if (DeleteRamEntries()) Status(L"STATE none");
+        return Finish(rc, L"The boot entry was not made (bcdedit " + step + L").");
     }
 
     // wim, index (the image), set_boot = 1 (make it the boot image of the file
@@ -194,11 +223,7 @@ namespace wimsmith
         for (const wstring& s : steps)
         {
             int rc = Bcdedit(s);
-            if (rc != 0)
-            {
-                DeleteRamEntries();
-                return Finish(rc, L"The boot entry was not made (bcdedit " + s + L").");
-            }
+            if (rc != 0) return NotMade(rc, s);
         }
         return Finish(0, L"OK: the next start (once) is from " + wimFile + L", image " + Num(index));
     }
@@ -391,25 +416,17 @@ namespace wimsmith
         for (const wstring& s : steps)
         {
             int rc = Bcdedit(s);
-            if (rc != 0) { DeleteRamEntries(); return Finish(rc, L"The boot entry was not made (bcdedit " + s + L")."); }
+            if (rc != 0) return NotMade(rc, s);
         }
         // the settings the other loaders share (not on every PC)
         Bcdedit(L"/set " + loader + L" inherit {bootloadersettings}", true);
         Bcdedit(L"/set " + loader + L" nx OptIn", true);
         int rc = Bcdedit(L"/bootsequence " + loader);
-        if (rc != 0) { DeleteRamEntries(); return Finish(rc, L"The boot entry was not made (bcdedit /bootsequence)."); }
+        if (rc != 0) return NotMade(rc, L"/bootsequence");
         return Finish(0, L"OK: the next start (once) is from the Windows in " + vhdFile);
     }
 
     // ---------- status / cancel (the command line: BootHop /status, /cancel) ----------
-
-    // the output of bcdedit (its element names are English in every language of Windows)
-    static std::vector<wstring> BcdLines(const wstring& args, int& rc)
-    {
-        std::string out, err;
-        rc = RunProcess(Combine(SystemDir(), L"bcdedit.exe"), args, out, err);
-        return SplitLines(FromCodePage(out + err, CP_OEMCP));
-    }
 
     // the value of an element: "name   value" (and its continuation lines, for lists)
     static std::vector<wstring> BcdValue(const std::vector<wstring>& lines, const wstring& name)
@@ -435,7 +452,7 @@ namespace wimsmith
     {
         int rc = 0;
         std::vector<wstring> seq = BcdValue(BcdLines(L"/enum {bootmgr} /v", rc), L"bootsequence");
-        if (rc != 0) return Finish(rc, L"bcdedit /enum {bootmgr} failed.");
+        if (rc != 0) return Finish(ERROR_GEN_FAILURE, L"bcdedit /enum {bootmgr} failed (" + Num(rc) + L").");   // not its own code: 1 means "none pending"
         bool any = false, pending = false;
         for (const wchar_t* id : { RamLoaderId, VhdLoaderId })
         {
@@ -452,7 +469,7 @@ namespace wimsmith
         }
         if (cancel)
         {
-            DeleteRamEntries();
+            if (!DeleteRamEntries()) return Finish(ERROR_GEN_FAILURE, L"An entry of BootHop is still there.");
             return Finish(0, any ? L"The entries of BootHop were deleted." : L"There was no entry of BootHop.");
         }
         return Finish(pending ? 0 : 1, pending ? L"The next start is from an entry of BootHop." : L"No start from BootHop is pending.");
